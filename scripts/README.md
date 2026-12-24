@@ -163,3 +163,22 @@ iptables -L tetherctrl_FORWARD -v -n | head -4   # 链尾 DROP 计数持续涨 =
 ip rule show | grep 21000                         # v4+v6 两条都要在
 ip -4 addr show wlan0                             # 不应有 inet 192.168.88.1
 ```
+
+## 十、换基站断 WiFi 与有 IPv6 地址但不通综合根治 (v1.10, 2026-12-24)
+
+### 现网日志暴露的六个根因(中国电信 `240e:870:...` 实测)
+1. **守护自杀 Bug**: `daemon()` 遇到 `wlan0 escaped bridge` 或 `bridge lost` 时调用 `stop()`, 而 `stop()` 无条件 `kill $(cat daemon.pid)` 直接把守护进程自身 `$$` 杀死 —— 刚杀完 `dnsmasq` 就中断, 拆桥和 `start()` 从未执行, 留下 `br0` 与 `wlan0` 同时挂 `88.1` + DHCP 停服 + 守护死亡。
+2. **双守护并发**: 面板点击「启动」或自启脚本重复拉起 `run.sh -d` 未清理旧守护, 导致多守护并发互殴。
+3. **v6 路由五表切换失步 & 首启缺 `ip6tables FORWARD`**:
+   - 开机建桥时若蜂窝 v6 晚到, `start()` 直接跳过整个 v6 块, 之后 `monitor()` 仅配了 `br0` 地址却未补 `ip6tables FORWARD` 与 `table sipa_eth0` 路由;
+   - 换基站切换前缀时, 回程三表补检只查 `grep "dev br0"` 而不核对新前缀, 表里永远卡在旧前缀导致新前缀回程全部黑洞。
+4. **幽灵旧前缀死循环狂杀 `dnsmasq`**: `br0` 未关 `accept_ra`/`autoconf` 且旧版只删 `${V6BR}::1/64`, 若 `br0` 残留旧前缀或 `dynamic` 地址(加上上游 `deprecated` 地址未过滤), `monitor()` 每轮误判前缀变化并反复 `kill -9` 重启 `dnsmasq`。
+5. **含前导零/压缩写法前缀导致 `proxy_ndp` 100% 失配**: Linux `/proc/net/nf_conntrack` 输出补零 IPv6 (如 `240e:0870:0040:4660:...`), 旧 `v6_in_prefix` 字面匹配恒假, 电信隐私地址无法自动补 `proxy_ndp`; 同时 RA/RDNSS 租期长达 `12h`, 换基站后客户端长时间继续使用已作废的旧前缀与旧 IPv6 DNS。
+6. **25s 阻塞巡检空窗**: `monitor()` 和 `spinwatch()` 每轮各同步 `sleep 5` + 尾 `sleep 15`, 框架换基站清空 `tetherctrl_FORWARD` 后最长 25s 全断网, 手机直接断开 WiFi。
+
+### 修复 (v1.10)
+- **拆分 `teardown_bridge()` 与 `stop()`**: 守护内部重建绝不杀自身 `$$`; `daemon()` 启动先清理其他 `run.sh -d` 实例; `wlan0`/`eth0` 逃逸优先**原地重新入桥**(不拆 `br0`、不断有线、不杀 `dnsmasq`), 失败才回退整桥重建。
+- **统一 `ensure_v6_dataplane()`**: `start()` 与 `monitor()` 共用同一套逻辑 — 强制 `br0` `accept_ra=0`/`autoconf=0`、上游跳过 `deprecated` 前缀、清除 `br0` 全部陈旧/dynamic 地址、同步刷新 **5 张路由表 (`main`/`sipa_eth0`/`local_network`/`legacy_system`/`legacy_network`)** 并删旧前缀路由、补检 `ip6tables FORWARD` 双向放行。
+- **规范化 IPv6 匹配 (`canon8`/`pfx4`)**: 统一展开 `::` 并去前导零, 单次 `awk` 完成 `proxy_ndp` 同步并清理旧前缀代理。
+- **无阻塞自旋采样 + 5s 轮询**: 自旋检测改为跨轮次对比 `/proc/uptime` + `stat/status/io`(零 `sleep 5` 阻塞), 默认 5s 巡检(`KANO_POLL_SEC` 可调), 换基站规则自愈延迟从 ~25s 降至 <=5s。
+- **`dnsmasq.conf` 适配移动蜂窝**: RA 与无状态 DHCPv6 租期缩短为 `5m` (`ra-param=br0,mtu:1500,30,300`), 上游 DNS 改运营商无关的 `223.5.5.5`/`119.29.29.29`。

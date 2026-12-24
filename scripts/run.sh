@@ -4,16 +4,17 @@
 # v1.5: + monitor 自家 dnsmasq 自旋检测 kill -9 重拉; v6 前缀刷新 kill 硬化 TERM+KILL (防 REUSEPORT 双活→新实例自旋)
 # v1.6: dnsmasq 存活检测改 cmdline 扫描(不依赖 pidfile) + 重拉失败 15s 自动重试 (修: 重拉失败→pidfile缺→永久无人重拉→RA停发v6黑洞)
 # v1.7: + hotspot_guard 热点守护 (修: 蜂窝重拨拆 tethering 栈后热点永不复活, 2026-10-14 01:15 事故 8h 断网)
-#       hostapd 消失 + 蜂窝在线 → 连续2轮确认 → HotspotCtl restart (UFI Tools 同款 dex, 框架保存配置原样生效)
-# v1.8: 运营商无关的蜂窝 v6 前缀 — 旧版把 2408::/16(联通) 写死, 换卡/换运营商(2409 移动 / 240e 电信 / 其他)v6 链整体失效
-#       改为从 $WAN 的 SLAAC(scope global dynamic) 地址推导 /64 前缀, 退化取任意 scope global(排除 fe80/ULA);
-#       可用 KANO_V6_PREFIX 显式覆盖(形如 2409:8a00:1234:0)。顺带修两处"正则与地址文本不匹配"的历史死代码:
-#       启动时 proxy NDP 播种 与 sipa 表 kernel 路由压制 —— 旧写法(去掉冒号拼正则 / 前缀少一个冒号)永不命中。
-# v1.9: v4 转发放行规则自愈 — 框架 netd 在 start() 之后会重建 tetherctrl_* 链(开机时序竞争),
-#       冲掉我们插的 br0<->sipa_eth0 ACCEPT → 链尾 DROP 吞掉全部客户端 v4 流量。
-#       2026-10-17 事故: 子路由(纯v4)全断而 v6 客户端照常, 1113+ 包被 DROP, 任何版本(≤v1.8)都无自愈。
-#       monitor 每轮补检: tetherctrl_FORWARD 两条放行 + ip rule 21000 + wlan0 幽灵 v4 复发;
-#       start() 的规则插入改幂等(-C||-I), 防重启时规则残留导致堆叠。
+#       hostapd 消失 + 蜂窝在线 → 连续确认 → HotspotCtl restart (UFI Tools 同款 dex, 框架保存配置原样生效)
+# v1.8: 运营商无关的蜂窝 v6 前缀 — 从 $WAN 的 SLAAC 地址推导 /64 前缀, 支持 KANO_V6_PREFIX 覆盖
+# v1.9: v4 转发放行规则自愈 — monitor 补检 tetherctrl_FORWARD + ip rule 21000 + wlan0 幽灵 v4
+# v1.10: 换基站断 WiFi + 有 IPv6 地址但不通 综合根治 (2026-12-24 电信现网日志实测复盘):
+#   1) 修守护自杀 + 防双守护并发: 拆分 teardown_bridge() 与 stop(), 守护重建桥不再 kill 自身 $$; daemon 启动先清旧守护
+#   2) wlan0/eth0 逃逸优先原地重新入桥(不拆 br0、不杀 dnsmasq、不断有线), 失败才回退完整重建
+#   3) 统一 ensure_v6_dataplane(): 无论开机延迟拿到 v6 还是换基站切前缀, 一律同步刷新全部 5 张路由表
+#      (main/sipa_eth0/local_network/legacy_system/legacy_network), 清除旧前缀路由并补检 ip6tables FORWARD 双向放行
+#   4) 关 br0 accept_ra/autoconf + 清理 br0 全部陈旧/dynamic 全局 v6 地址 + 上游跳过 deprecated 前缀, 根治幽灵旧前缀死循环狂杀 dnsmasq
+#   5) v6 地址统一规范化(展开 :: + 去前导零): 修复电信等含前导零前缀下 nf_conntrack proxy_ndp 100% 失配与压缩路由删除失配
+#   6) 自旋检测改为跨轮次无阻塞采样(零 sleep 5 阻塞), 守护巡检周期缩短至 5s(KANO_POLL_SEC 可调), 换基站断网空窗从 ~25s 降至 <=5s
 # 用法: run.sh -s|-k|-r|-t|-m|-d  (start/stop/restart/status/monitor/daemon)
 # 依赖: bin/dnsmasq (2.90 armv7 static, Android-patched), bin/hotspotctl.dex (UFI Tools 提取), /system/bin/ip, iptables
 # 全部内存态, stop 或重启即还原出厂
@@ -29,6 +30,24 @@ WAN=sipa_eth0
 BR_IP=192.168.88.1
 BR_NET=192.168.88.0/24
 RULE_PREF=21000
+LOOP_INTERVAL="${KANO_POLL_SEC:-5}"
+HS_CONFIRM="${KANO_HS_CONFIRM:-3}"
+DAEMON_MODE=0
+
+# 守护内无阻塞自旋采样状态 (纯内存, 零 eMMC 写入)
+OWN_PREV_PID=""
+OWN_PREV_T=""
+OWN_PREV_V=""
+OWN_PREV_R=""
+OWN_PREV_UP=""
+OWN_SPIN_HITS=0
+VEN_PREV_PID=""
+VEN_PREV_T=""
+VEN_PREV_V=""
+VEN_PREV_R=""
+VEN_PREV_UP=""
+VEN_SPIN_HITS=0
+HS_HITS=0
 
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/bridge.log"
@@ -40,61 +59,183 @@ log() {
     printf '%s\n' "$*"
 }
 
-# ---------- 运营商无关的蜂窝 IPv6 前缀 (v1.8) ----------
-# 背景: 旧版把运营商前缀写死为 2408::/16(中国联通), 换卡/换运营商(2409 移动 / 240e 电信 / 其他)后 v6 链整体失效。
-# 现在统一从接口上实际拿到的地址推导:
-#   1) KANO_V6_PREFIX 环境变量显式覆盖(形如 2409:8a00:1234:0, 可带 ::) — 前缀异常/测试用
-#   2) 接口上 scope global dynamic(SLAAC) 的地址 → 该 /64 前缀(前 4 个 hextet)
-#   3) 退化: 任意 scope global 地址(排除 fe80 链路本地 与 fc00::/7 ULA)
-# 输出形如 "2408:8409:7901:25ca"(不带 ::); 找不到输出空。
-# 注: 取前缀前必须展开 "::" —— 运营商 /64 常含全零 hextet(如 240e:3a0::/64), 直接 cut -d: -f1-4 会切错。
-# 共用 awk: 从 `ip -6 addr show` 形状的文本里取 /64 前缀
-#   优先 scope global dynamic(SLAAC); 退化取任意 scope global; 排除 fe80 链路本地 与 fc00::/7 ULA
-#   必须先展开 "::" —— 运营商 /64 常含全零 hextet(如 240e:3a0::/64), 直接 cut -d: -f1-4 会切错
-V6PFX_AWK='
-        function expand(a,   p, L, R, i, full) {
-            sub(/\/[0-9]+$/, "", a)
-            if (a !~ /::/) return a
-            split(a, p, "::")
-            L = split(p[1], X, ":"); R = (p[2] == "" ? 0 : split(p[2], Y, ":"))
-            full = p[1]
-            for (i = 0; i < 8 - L - R; i++) full = full ":0"
-            return full ":" p[2]
-        }
-        /inet6/ && /scope global/ {
-            a = $2
-            if (a ~ /^fe80/ || a ~ /^f[cd]/) next
-            split(expand(a), H, ":")
-            pre = H[1] ":" H[2] ":" H[3] ":" H[4]
-            if ($0 ~ /dynamic/) { if (dyn == "") dyn = pre } else if (glo == "") glo = pre
-        }
-        END { print (dyn != "" ? dyn : glo) }'
-
-v6_prefix_of() {   # $1 = 接口名
-    ip -6 addr show dev "$1" 2>/dev/null | awk "$V6PFX_AWK"
+uptime_sec() {
+    u=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+    case "$u" in ''|*[!0-9]*) u=$(date +%s 2>/dev/null || echo 0) ;; esac
+    printf '%s' "$u"
 }
 
-v6_prefix_of_addr() {   # $1 = 地址字面量(可带 /len) → 其 /64 前缀
-    printf 'inet6 %s/64 scope global dynamic\n' "${1%%/*}" | awk "$V6PFX_AWK"
+# ---------- 运营商无关的蜂窝 IPv6 规范化与前缀推导 (v1.8 -> v1.10) ----------
+# 统一用 POSIX awk 展开 "::" 并去掉每段前导零(如 240e:0870:0000:4958 -> 240e:870:0:4958),
+# 兼容 iproute2 压缩输出、/proc/net/nf_conntrack 补零输出、以及压缩写法的 KANO_V6_PREFIX。
+V6LIB_AWK='
+function norm_hex(h) {
+    h = tolower(h)
+    sub(/^0+/, "", h)
+    return (h == "" ? "0" : h)
+}
+function canon8(a,   p, X, Y, L, R, i, n, H) {
+    sub(/\/[0-9]+$/, "", a)
+    a = tolower(a)
+    if (a !~ /^[0-9a-f:]+$/ || a !~ /:/) return ""
+    if (a ~ /::/) {
+        if (split(a, p, "::") != 2) return ""
+        L = (p[1] == "" ? 0 : split(p[1], X, ":"))
+        R = (p[2] == "" ? 0 : split(p[2], Y, ":"))
+        if (L + R > 8) return ""
+        n = 0
+        for (i = 1; i <= L; i++) H[++n] = norm_hex(X[i])
+        for (i = 0; i < 8 - L - R; i++) H[++n] = "0"
+        for (i = 1; i <= R; i++) H[++n] = norm_hex(Y[i])
+    } else {
+        n = split(a, X, ":")
+        if (n != 8) return ""
+        for (i = 1; i <= 8; i++) H[i] = norm_hex(X[i])
+    }
+    return H[1] ":" H[2] ":" H[3] ":" H[4] ":" H[5] ":" H[6] ":" H[7] ":" H[8]
+}
+function pfx4(a,   c, H, n) {
+    c = canon8(a)
+    if (c != "") {
+        split(c, H, ":")
+        return H[1] ":" H[2] ":" H[3] ":" H[4]
+    }
+    sub(/\/[0-9]+$/, "", a)
+    a = tolower(a)
+    if (a ~ /^[0-9a-f:]+$/ && a !~ /::/) {
+        n = split(a, H, ":")
+        if (n == 4) return norm_hex(H[1]) ":" norm_hex(H[2]) ":" norm_hex(H[3]) ":" norm_hex(H[4])
+    }
+    return ""
+}
+function is_global_pfx(p) {
+    if (p == "") return 0
+    if (p ~ /^fe[89ab][0-9a-f]:/ || p ~ /^f[cd][0-9a-f][0-9a-f]:/ || p ~ /^ff[0-9a-f][0-9a-f]:/) return 0
+    if (p == "0:0:0:0") return 0
+    return 1
+}
+'
+
+# 从接口地址中取最优 /64 前缀:
+# 优先级: 非 deprecated dynamic > 非 deprecated static > deprecated dynamic > deprecated static
+v6_prefix_of() {   # $1 = 接口名
+    ip -6 addr show dev "$1" 2>/dev/null | awk "$V6LIB_AWK"'
+        /inet6/ && /scope global/ {
+            p = pfx4($2)
+            if (!is_global_pfx(p)) next
+            dep = ($0 ~ /deprecated/ ? 1 : 0)
+            dyn = ($0 ~ /dynamic/ ? 1 : 0)
+            if (!dep && dyn) { if (p1 == "") p1 = p }
+            else if (!dep)   { if (p2 == "") p2 = p }
+            else if (dyn)    { if (p3 == "") p3 = p }
+            else             { if (p4 == "") p4 = p }
+        }
+        END {
+            if (p1 != "") print p1
+            else if (p2 != "") print p2
+            else if (p3 != "") print p3
+            else if (p4 != "") print p4
+        }
+    '
+}
+
+v6_prefix_of_addr() {   # $1 = 地址或前缀字面量(支持 :: 压缩、前导零、/len) → 规范 4 段前缀
+    printf '%s\n' "$1" | awk "$V6LIB_AWK"' { p = pfx4($0); if (is_global_pfx(p)) print p }'
 }
 
 cellular_v6_prefix() {   # 上游($WAN)前缀, 支持 KANO_V6_PREFIX 覆盖
-    if [ -n "$KANO_V6_PREFIX" ]; then printf '%s' "${KANO_V6_PREFIX%::}"; return 0; fi
+    if [ -n "$KANO_V6_PREFIX" ]; then
+        v6_prefix_of_addr "$KANO_V6_PREFIX"
+        return 0
+    fi
     v6_prefix_of "$WAN"
 }
 
-v6_in_prefix() {   # $1=地址 $2=/64 前缀; 前缀的两种写法都认(2409:8a00:1234:0 / 2409:8a00:1234::)
-    case "$1" in
-        "$2":*|"$2"::*) return 0 ;;
-        *) return 1 ;;
-    esac
+v6_in_prefix() {   # $1=地址 $2=/64 前缀; 规范化后比对
+    a_p=$(v6_prefix_of_addr "$1")
+    w_p=$(v6_prefix_of_addr "$2")
+    [ -n "$a_p" ] && [ "$a_p" = "$w_p" ]
+}
+
+# ---------- 进程管理 (精确 PID, 绝不 pkill -f, 绝不自杀 $$) ----------
+own_dnsmasq_pids() {
+    {
+        if [ -f "$PIDF" ]; then
+            P=$(cat "$PIDF" 2>/dev/null)
+            case "$P" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if kill -0 "$P" 2>/dev/null && tr '\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -q "dnsmasq"; then
+                        echo "$P"
+                    fi
+                    ;;
+            esac
+        fi
+        ps -A -o PID,ARGS 2>/dev/null | awk -v c="conf-file=$CONF" 'index($0, c) && !/awk/ {print $1}'
+    } | awk '!seen[$1]++ && $1 ~ /^[0-9]+$/ {print $1}'
+}
+
+kill_own_dnsmasq() {
+    PIDS=$(own_dnsmasq_pids)
+    if [ -n "$PIDS" ]; then
+        for P in $PIDS; do
+            kill "$P" 2>/dev/null
+        done
+        # 仅当仍有存活进程时再等并补 -9 (自旋实例不响应 SIGTERM)
+        ALIVE=0
+        for P in $PIDS; do kill -0 "$P" 2>/dev/null && ALIVE=1; done
+        if [ "$ALIVE" -eq 1 ]; then
+            sleep 1
+            for P in $PIDS; do
+                kill -0 "$P" 2>/dev/null && kill -9 "$P" 2>/dev/null
+            done
+            ALIVE=0
+            for P in $PIDS; do kill -0 "$P" 2>/dev/null && ALIVE=1; done
+            [ "$ALIVE" -eq 1 ] && sleep 1
+        fi
+    fi
+    rm -f "$PIDF"
+}
+
+start_own_dnsmasq() {
+    [ -x "$DM" ] || { log "WARN: $DM missing or not executable, no DHCP/DNS"; return 1; }
+    [ -f "$MODDIR/dnsmasq.hosts.conf" ] || echo "# 域名劫持条目: address=/域名/IP" > "$MODDIR/dnsmasq.hosts.conf"
+    "$DM" --conf-file="$CONF" 2>>"$LOG"
+}
+
+DM_RESTARTED=0
+restart_own_dnsmasq() {
+    kill_own_dnsmasq
+    if start_own_dnsmasq; then
+        DM_RESTARTED=1
+        return 0
+    fi
+    log "WARN: dnsmasq restart failed (EADDRINUSE?), will retry next round"
+    return 1
+}
+
+kill_other_daemons() {
+    if [ -f "$MODDIR/daemon.pid" ]; then
+        DPID=$(cat "$MODDIR/daemon.pid" 2>/dev/null)
+        case "$DPID" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$DPID" != "$$" ] && kill -0 "$DPID" 2>/dev/null; then
+                    tr '\0' ' ' < "/proc/$DPID/cmdline" 2>/dev/null | grep -q "run\.sh" && kill "$DPID" 2>/dev/null
+                fi
+                ;;
+        esac
+    fi
+    for P in $(ps -A -o PID,PPID,ARGS 2>/dev/null | awk -v me="$$" '$1 != me && $2 != me && /run\.sh[ \t]+(-d|daemon)([ \t]|$)/ && !/awk/ {print $1}'); do
+        kill "$P" 2>/dev/null
+    done
 }
 
 # 等热点起来 (wlan0 有 IPv4 且 hostapd 在跑), 最多 120s
 wait_hotspot() {
     i=0
     while [ $i -lt 60 ]; do
-        if [ -n "$(pidof hostapd)" ] && ip -4 addr show wlan0 2>/dev/null | grep -q "inet 192.168.88.1"; then
+        if [ -n "$(pidof hostapd)" ] && ip -4 addr show wlan0 2>/dev/null | grep -q "inet $BR_IP"; then
             return 0
         fi
         sleep 2
@@ -103,56 +244,58 @@ wait_hotspot() {
     return 1
 }
 
-# ---------- v1.7 热点守护 ----------
-# 背景事故: 蜂窝 modem 掉线重拨 → 厂商固件拆掉整个 tethering 栈(含 SoftAp/hostapd)
-#          → 无任何组件负责复活热点 → 半夜断网到手动重启 (2026-10-14 01:15, 8h)
-# 检测: hostapd 进程消失 且 蜂窝 sipa_eth0 有 IPv4 (有上联才值得拉热点)
-# 确认: 连续 2 轮命中才动手 (15s×2≈30s), 防误杀"重启中"的热点 (厂商/用户主动重启也走 hostapd 消失)
-# 恢复: HotspotCtl restart — UFI Tools App 内置同款 dex (assets/shell/hotspotctl.dex),
-#       内部走框架 startTetheredHotspot → 框架保存的 SoftApConfiguration 原样生效 (SSID/密码/频段/隐藏/超时全一致)
-# env : app_process 需要 BOOTCLASSPATH, dropbear SSH/boot.sh 环境没有 → 运行时从 system_server environ 提取 (不硬编码)
-# 退避: 失败连续 3 次后退避到 5min 一次, 成功即复位; 状态记 hsguard.state
-# 观察: HSGUARD_OBSERVE=1 时只记日志不执行 restart (排障期用)
+# ---------- v1.7 -> v1.10 热点守护 ----------
 hotspot_guard() {
-    [ -f "$HS_DEX" ] || { log "hsguard: WARN hotspotctl.dex missing, guard disabled"; return 0; }
+    [ -f "$HS_DEX" ] || { [ "$DAEMON_MODE" -eq 0 ] && log "hsguard: WARN hotspotctl.dex missing, guard disabled"; return 0; }
     [ -f "$MODDIR/hsguard.off" ] && return 0
 
-    # 死亡判定 (hostapd 活着时不写盘 — 15s×5760次/天会磨 eMMC, 仅内容变化才写)
     if [ -n "$(pidof hostapd)" ]; then
+        if [ "$DAEMON_MODE" -eq 1 ]; then
+            HS_HITS=0
+        else
+            rm -f "$MODDIR/hsguard.hits" 2>/dev/null
+        fi
         [ "$(cat "$MODDIR/hsguard.state" 2>/dev/null)" != "fails=0 lastts=0" ] && echo "fails=0 lastts=0" > "$MODDIR/hsguard.state"
-        rm -f "$MODDIR/hsguard.hits" 2>/dev/null
         return 0
     fi
-    # hostapd 不在: 蜂窝要有 IPv4 才动手 (飞行模式/无服务时拉热点无意义, 静默等)
+    # hostapd 不在: 蜂窝要有 IPv4 才动手 (飞行模式/无服务时拉热点无意义)
     ip -4 addr show "$WAN" 2>/dev/null | grep -q "inet " || return 0
 
-    # 退避检查: 上次尝试失败连续>=3次 → 5 分钟最多试一次
-    eval "$(cat "$MODDIR/hsguard.state" 2>/dev/null)" 2>/dev/null
+    # 退避检查: 连续失败>=3次 → 5 分钟最多试一次 (兼容 NTP 校时回跳)
+    fails=0; lastts=0
+    [ -f "$MODDIR/hsguard.state" ] && eval "$(cat "$MODDIR/hsguard.state" 2>/dev/null)" 2>/dev/null
     FAILS=${fails:-0}
     LASTTS=${lastts:-0}
-    NOW=$(date +%s)
-    [ "$FAILS" -ge 3 ] && [ $((NOW - LASTTS)) -lt 300 ] && return 0
-
-    # 连续命中计数
-    HITS=$(cat "$MODDIR/hsguard.hits" 2>/dev/null || echo 0)
-    case "$HITS" in ''|*[!0-9]*) HITS=0 ;; esac
-    HITS=$((HITS+1))
-    echo "$HITS" > "$MODDIR/hsguard.hits"
-    if [ "$HITS" -lt 2 ]; then
-        log "hsguard: hostapd gone, cellular up — round $HITS, waiting for confirm"
+    NOW=$(date +%s 2>/dev/null || echo 0)
+    if [ "$FAILS" -ge 3 ] && [ "$NOW" -ge "$LASTTS" ] && [ $((NOW - LASTTS)) -lt 300 ]; then
         return 0
     fi
-    echo 0 > "$MODDIR/hsguard.hits"
 
-    # 观察模式
+    # 连续命中计数 (daemon 态放内存, 减少 eMMC 写入)
+    if [ "$DAEMON_MODE" -eq 1 ]; then
+        HS_HITS=$((HS_HITS + 1))
+        HITS=$HS_HITS
+    else
+        HITS=$(cat "$MODDIR/hsguard.hits" 2>/dev/null || echo 0)
+        case "$HITS" in ''|*[!0-9]*) HITS=0 ;; esac
+        HITS=$((HITS + 1))
+        echo "$HITS" > "$MODDIR/hsguard.hits"
+    fi
+    if [ "$HITS" -lt "$HS_CONFIRM" ]; then
+        [ "$HITS" -eq 1 ] && log "hsguard: hostapd gone, cellular up — round $HITS/$HS_CONFIRM, waiting"
+        return 0
+    fi
+    if [ "$DAEMON_MODE" -eq 1 ]; then HS_HITS=0; else echo 0 > "$MODDIR/hsguard.hits"; fi
+
     if [ -f "$MODDIR/hsguard.observe" ]; then
-        log "hsguard: OBSERVE hostapd dead ${HITS}+ rounds, cellular up — would restart (observe mode)"
-        echo 0 > "$MODDIR/hsguard.hits"
+        log "hsguard: OBSERVE hostapd dead ${HITS} rounds, cellular up — would restart (observe mode)"
         return 0
     fi
 
-    log "hsguard: hostapd dead (confirmed), restarting hotspot via HotspotCtl"
-    BCP=$(tr "\0" "\n" < /proc/$(pidof system_server)/environ 2>/dev/null | grep "^BOOTCLASSPATH=" | head -1)
+    log "hsguard: hostapd dead (confirmed ${HITS} rounds), restarting hotspot via HotspotCtl"
+    SS_PID=$(pidof system_server 2>/dev/null | awk '{print $1}')
+    BCP=""
+    [ -n "$SS_PID" ] && BCP=$(tr "\0" "\n" < "/proc/$SS_PID/environ" 2>/dev/null | grep "^BOOTCLASSPATH=" | head -1)
     [ -n "$BCP" ] || { log "hsguard: ERROR no BOOTCLASSPATH from system_server, try next round"; return 0; }
     export "$BCP" ANDROID_DATA=/data ANDROID_ROOT=/system \
         ANDROID_ART_ROOT=/apex/com.android.art ANDROID_I18N_ROOT=/apex/com.android.i18n \
@@ -163,18 +306,335 @@ hotspot_guard() {
     echo "$OUT" | head -3 >> "$LOG"
     if [ "$RC" -eq 0 ] && echo "$OUT" | grep -q "restarted and enabled"; then
         echo "fails=0 lastts=$NOW" > "$MODDIR/hsguard.state"
-        log "hsguard: hotspot restart OK — framework config intact, daemon will rebuild bridge"
+        log "hsguard: hotspot restart OK — framework config intact, daemon will re-attach wlan0"
     else
-        NEWF=$((FAILS+1))
+        NEWF=$((FAILS + 1))
         echo "fails=$NEWF lastts=$NOW" > "$MODDIR/hsguard.state"
         log "hsguard: WARN restart rc=$RC (fails=$NEWF) — $OUT"
     fi
     return 0
 }
 
+# ---------- IPv4 转发、分流与兼容规则统一确保 ----------
+ensure_v4_dataplane() {
+    mode="${1:-monitor}"
+
+    # 桥口必须 UP 且持有 192.168.88.1/24
+    ip -4 addr show "$BR" 2>/dev/null | grep -q "inet $BR_IP/" || {
+        ip addr add "$BR_IP/24" dev "$BR" 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: $BR missing $BR_IP/24, re-added"
+    }
+    ip link set "$BR" up 2>/dev/null
+
+    # DNS 劫持豁免: 发往 br0 IP 的 53 查询直达本机 dnsmasq (仅当 CLASH_DNS 链存在)
+    if iptables -t nat -L CLASH_DNS >/dev/null 2>&1; then
+        iptables -t nat -C CLASH_DNS -d "$BR_IP" -p udp -m udp --dport 53 -j RETURN 2>/dev/null || \
+            iptables -t nat -I CLASH_DNS 1 -d "$BR_IP" -p udp -m udp --dport 53 -j RETURN 2>/dev/null
+        iptables -t nat -C CLASH_DNS -d "$BR_IP" -p tcp -m tcp --dport 53 -j RETURN 2>/dev/null || \
+            iptables -t nat -I CLASH_DNS 1 -d "$BR_IP" -p tcp -m tcp --dport 53 -j RETURN 2>/dev/null
+    fi
+
+    # kano_wireguard 分流兼容 (仅当 WG_ROUTE_wg0 链存在)
+    if iptables -t mangle -L WG_ROUTE_wg0 >/dev/null 2>&1; then
+        iptables -t mangle -C PREROUTING -i "$BR" -j WG_ROUTE_wg0 2>/dev/null || \
+            iptables -t mangle -I PREROUTING 1 -i "$BR" -j WG_ROUTE_wg0 2>/dev/null
+    fi
+
+    # v4 策略分流 (对齐 ip rule show 真实输出格式 "21000:\t...")
+    if ! ip rule show 2>/dev/null | grep -q "^$RULE_PREF:.*iif $BR lookup $WAN"; then
+        ip rule add pref "$RULE_PREF" iif "$BR" lookup "$WAN" 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: ip rule $RULE_PREF re-added"
+    fi
+
+    # tetherctrl_FORWARD 双向放行
+    if ! iptables -C tetherctrl_FORWARD -i "$BR" -o "$WAN" -j ACCEPT 2>/dev/null; then
+        iptables -I tetherctrl_FORWARD 1 -i "$BR" -o "$WAN" -j ACCEPT 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: tetherctrl v4 FORWARD rule re-added (framework rebuilt chain)"
+    fi
+    if ! iptables -C tetherctrl_FORWARD -i "$WAN" -o "$BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+        iptables -I tetherctrl_FORWARD 1 -i "$WAN" -o "$BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: tetherctrl v4 return rule re-added"
+    fi
+
+    # 框架幽灵重配 wlan0 v4 清理
+    if ip -4 addr show wlan0 2>/dev/null | grep -q "inet $BR_IP/"; then
+        ip addr del "$BR_IP/24" dev wlan0 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: ghost v4 on wlan0 removed"
+    fi
+
+    # local_network 表黑洞修复 (wlan0 残留 88.0/24 或缺失 br0 路由)
+    if ip route show table local_network 2>/dev/null | grep -q "$BR_NET dev wlan0" || \
+       ! ip route show table local_network 2>/dev/null | grep -q "$BR_NET dev $BR"; then
+        ip route replace "$BR_NET" dev "$BR" table local_network 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: local_network v4 route fixed"
+    fi
+
+    # eth0 随机段路由指回 br0
+    ETNET=$(ip -4 addr show eth0 2>/dev/null | grep -oE "inet 192\.168\.[0-9]+\." | head -1 | cut -d" " -f2)
+    if [ -n "$ETNET" ] && ! ip route show table local_network 2>/dev/null | grep -q "${ETNET}0/24 dev $BR"; then
+        ip route replace "${ETNET}0/24" dev "$BR" table local_network 2>/dev/null
+    fi
+}
+
+# ---------- IPv6 数据面统一同步 (start & monitor 共用, v1.10 核心修复) ----------
+# 同步 br0 地址: 删除所有非目标前缀或 dynamic 的全局地址, 确保仅存在 ${want}::1/64
+# 返回 0 表示 br0 地址有变更(调用方需重启 dnsmasq); 返回 1 表示已完全一致
+sync_br_v6_addr() {
+    want="$1"
+    want_c=$(printf '%s\n' "${want}::1" | awk "$V6LIB_AWK"' { print canon8($0) }')
+    PLAN=$(ip -6 addr show dev "$BR" 2>/dev/null | awk -v want_c="$want_c" "$V6LIB_AWK"'
+        /inet6/ && /scope global/ {
+            c = canon8($2)
+            p = pfx4($2)
+            if (!is_global_pfx(p)) next
+            if (c == want_c && $2 ~ /\/64$/ && $0 !~ /dynamic/) {
+                have = 1
+            } else {
+                print "DEL " $2
+            }
+        }
+        END { if (have) print "HAVE" }
+    ')
+    have_want=0
+    changed=0
+    while read -r act val; do
+        case "$act" in
+            HAVE) have_want=1 ;;
+            DEL)
+                if [ -n "$val" ]; then
+                    ip -6 addr del "$val" dev "$BR" 2>/dev/null
+                    changed=1
+                    log "v6: removed stale br0 addr $val"
+                fi
+                ;;
+        esac
+    done <<EOF
+$PLAN
+EOF
+    if [ "$have_want" -eq 0 ]; then
+        ip -6 addr replace "${want}::1/64" dev "$BR" 2>/dev/null
+        changed=1
+    fi
+    [ "$changed" -eq 1 ] && return 0 || return 1
+}
+
+# 同步全部 5 张路由表 (main / sipa_eth0 / local_network / legacy_system / legacy_network):
+# 删除旧前缀 dev br0 静态路由, 补齐新前缀 dev br0 路由, 压制 sipa_eth0 kernel 路由, 清 wlan0 幽灵路由
+sync_v6_routes() {
+    want="$1"
+    mode="${2:-monitor}"
+    for T in main "$WAN" local_network legacy_system legacy_network; do
+        if [ "$T" = "main" ]; then
+            ROUTES=$(ip -6 route show 2>/dev/null)
+        else
+            ROUTES=$(ip -6 route show table "$T" 2>/dev/null)
+        fi
+        PLAN=$(printf '%s\n' "$ROUTES" | awk -v want="$want" -v br="$BR" -v wan="$WAN" -v tbl="$T" "$V6LIB_AWK"'
+            {
+                if ($1 !~ /\/64$/) next
+                p = pfx4($1)
+                if (!is_global_pfx(p)) next
+                if ($0 ~ ("dev " br "([ \t]|$)")) {
+                    if (p == want) {
+                        have_br = 1
+                    } else if ($0 !~ /proto kernel/) {
+                        print "DEL_BR " $1
+                    }
+                }
+                if (tbl == wan && p == want && $0 ~ ("dev " wan "([ \t]|$)") && $0 ~ /proto kernel/) {
+                    print "DEL_WK " $1
+                }
+                if (tbl == "local_network" && $0 ~ /dev wlan0([ \t]|$)/) {
+                    print "DEL_W0 " $1
+                }
+            }
+            END { if (!have_br) print "ADD_BR -" }
+        ')
+        while read -r act dst; do
+            case "$act" in
+                DEL_BR)
+                    if [ "$T" = "main" ]; then
+                        ip -6 route del "$dst" dev "$BR" 2>/dev/null
+                    else
+                        ip -6 route del "$dst" dev "$BR" table "$T" 2>/dev/null
+                    fi
+                    ;;
+                DEL_WK)
+                    ip -6 route del "$dst" dev "$WAN" proto kernel table "$WAN" 2>/dev/null
+                    [ "$mode" = "monitor" ] && log "v6: sipa kernel route suppressed ($dst)"
+                    ;;
+                DEL_W0)
+                    ip -6 route del "$dst" dev wlan0 table local_network 2>/dev/null
+                    [ "$mode" = "monitor" ] && log "v6: removed ghost wlan0 route in local_network ($dst)"
+                    ;;
+                ADD_BR)
+                    if [ "$T" = "main" ]; then
+                        ip -6 route replace "${want}::/64" dev "$BR" 2>/dev/null
+                    else
+                        ip -6 route replace "${want}::/64" dev "$BR" table "$T" 2>/dev/null
+                    fi
+                    [ "$mode" = "monitor" ] && log "v6: table $T -> ${want}::/64 dev $BR"
+                    ;;
+            esac
+        done <<EOF
+$PLAN
+EOF
+    done
+}
+
+# 单次 awk 完成 proxy NDP 同步 (展开 :: + 去前导零, 修复电信 conntrack 失配, 同时清理旧前缀代理)
+sync_proxy_ndp() {
+    want="$1"
+    echo 1 > "/proc/sys/net/ipv6/conf/$WAN/proxy_ndp" 2>/dev/null
+    {
+        ip -6 neigh show proxy dev "$WAN" 2>/dev/null | awk '{print "P " $1}'
+        ip -6 addr show dev "$WAN" 2>/dev/null | awk '/inet6/ && /scope global/ {print "S " $2}'
+        ip -6 neigh show dev "$BR" 2>/dev/null | awk '$0 !~ /FAILED/ {print "N " $1}'
+        grep "^ipv6" /proc/net/nf_conntrack 2>/dev/null | awk '{
+            for (i = 1; i <= NF; i++) {
+                if (substr($i, 1, 4) == "src=") print "C " substr($i, 5)
+            }
+        }'
+    } | awk -v want="$want" "$V6LIB_AWK"'
+        {
+            tag = $1; raw = $2
+            c = canon8(raw)
+            if (c == "") next
+            p = pfx4(c)
+            if (!is_global_pfx(p)) next
+            if (tag == "P") {
+                proxied[c] = 1
+                if (p != want) print "DEL " raw " old"
+            } else if (tag == "S") {
+                self_wan[c] = 1
+            } else if (p == want && !(c in proxied) && !(c in self_wan) && !(c in added)) {
+                if (c == (want ":0:0:0:1")) next
+                added[c] = 1
+                print "ADD " c " " tag
+            }
+        }
+    ' | while read -r act addr src; do
+        case "$act" in
+            ADD)
+                ip -6 neigh replace proxy "$addr" dev "$WAN" 2>/dev/null && \
+                    log "v6: proxy NDP +$addr (from $src)"
+                ;;
+            DEL)
+                ip -6 neigh del proxy "$addr" dev "$WAN" 2>/dev/null
+                ;;
+        esac
+    done
+}
+
+ensure_v6_dataplane() {
+    mode="${1:-monitor}"
+
+    # 1) 强约束从属口禁 v6、br0 禁 accept_ra/autoconf (防 br0 自己收 RA 产生幽灵 dynamic 地址!)
+    if [ "$(cat /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null)" != "1" ] || \
+       [ "$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null)" = "0" ]; then
+        echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
+        echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null
+        [ "$mode" = "monitor" ] && log "v6: slave disable_ipv6 re-applied"
+    fi
+    echo 0 > "/proc/sys/net/ipv6/conf/$BR/accept_ra" 2>/dev/null
+    echo 0 > "/proc/sys/net/ipv6/conf/$BR/autoconf" 2>/dev/null
+
+    # 清理框架复活到 wlan0 的全局 v6 地址
+    for W6 in $(ip -6 addr show wlan0 2>/dev/null | awk '/inet6/ && /scope global/ {print $2}'); do
+        log "v6: framework v6 resurrected on wlan0 ($W6), removing"
+        ip -6 addr del "$W6" dev wlan0 2>/dev/null
+        P6=$(v6_prefix_of_addr "$W6")
+        [ -n "$P6" ] && ip -6 route del "${P6}::/64" dev wlan0 table 1032 2>/dev/null
+    done
+
+    # 2) v6 分流规则与 ip6tables FORWARD 始终确保 (即使上游 v6 晚到, 规则也已就位)
+    if ! ip -6 rule show 2>/dev/null | grep -q "^$RULE_PREF:.*iif $BR lookup $WAN"; then
+        ip -6 rule add pref "$RULE_PREF" iif "$BR" lookup "$WAN" 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: v6 ip rule $RULE_PREF re-added"
+    fi
+    if ! ip6tables -C FORWARD -i "$BR" -o "$WAN" -j ACCEPT 2>/dev/null; then
+        ip6tables -I FORWARD 1 -i "$BR" -o "$WAN" -j ACCEPT 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: ip6tables FORWARD br0->wan re-added"
+    fi
+    if ! ip6tables -C FORWARD -i "$WAN" -o "$BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+        ip6tables -I FORWARD 1 -i "$WAN" -o "$BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+        [ "$mode" = "monitor" ] && log "monitor: ip6tables FORWARD wan->br0 return re-added"
+    fi
+
+    # 3) 上游蜂窝 v6 前缀推导与同步
+    V6P=$(cellular_v6_prefix)
+    if [ -z "$V6P" ]; then
+        [ "$mode" = "start" ] && log "WARN: no cellular v6 prefix yet, daemon will auto-enable once ready"
+        return 0
+    fi
+
+    OLD_BR_P=$(v6_prefix_of "$BR")
+    if sync_br_v6_addr "$V6P"; then
+        if [ "$mode" = "start" ]; then
+            log "cellular v6 prefix = ${V6P}/64 (运营商无关自动推导; KANO_V6_PREFIX 可覆盖)"
+        else
+            log "monitor: v6 prefix synced ($OLD_BR_P -> $V6P), restarting dnsmasq"
+        fi
+        restart_own_dnsmasq
+    fi
+
+    # 4) 无论地址本轮是否变化, 始终确保 5 张路由表与 proxy NDP 精确指向当前前缀
+    sync_v6_routes "$V6P" "$mode"
+    sync_proxy_ndp "$V6P"
+    [ "$mode" = "start" ] && log "ipv6 up: ${V6P}::1/64 on $BR, RA enabled"
+    return 0
+}
+
+# ---------- 桥接从属口逃逸检查与原地修复 (v1.10) ----------
+# 返回 0 表示桥接正常; 返回 1 表示已触发整桥重建(调用方应结束本轮)
+ensure_bridge_slaves() {
+    # wlan0 逃逸 (热点重建后新 wlan0 不在 br0): 复验 2s 排除瞬态, 优先原地入桥不断有线与 dnsmasq
+    if [ -n "$(pidof hostapd)" ] && ! ip -d link show wlan0 2>/dev/null | grep -q "master $BR"; then
+        sleep 2
+        if [ -n "$(pidof hostapd)" ] && ! ip -d link show wlan0 2>/dev/null | grep -q "master $BR"; then
+            log "monitor: wlan0 escaped bridge (hotspot recreated), re-attaching"
+            WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null)
+            [ -n "$WMAC" ] && ip link set "$BR" address "$WMAC" 2>/dev/null
+            echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
+            if ip link set wlan0 master "$BR" 2>/dev/null; then
+                ip link set "$BR" up 2>/dev/null
+                ip addr del "$BR_IP/24" dev wlan0 2>/dev/null
+                ip -4 addr show "$BR" 2>/dev/null | grep -q "inet $BR_IP/" || ip addr add "$BR_IP/24" dev "$BR" 2>/dev/null
+                ip route replace "$BR_NET" dev "$BR" table local_network 2>/dev/null
+                log "monitor: wlan0 re-attached to $BR in-place"
+            else
+                log "monitor: wlan0 in-place attach failed, rebuilding bridge (keeping daemon alive)"
+                teardown_bridge >/dev/null 2>&1
+                sleep 1
+                start >/dev/null 2>&1
+                return 1
+            fi
+        fi
+    fi
+
+    # eth0 逃逸 (USB 网卡重插或 EthernetTracker 重置)
+    if ip link show eth0 >/dev/null 2>&1 && ! ip -d link show eth0 2>/dev/null | grep -q "master $BR"; then
+        echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null
+        if ip link set eth0 master "$BR" 2>/dev/null; then
+            ETNET=$(ip -4 addr show eth0 2>/dev/null | grep -oE "inet 192\.168\.[0-9]+\." | head -1 | cut -d" " -f2)
+            [ -n "$ETNET" ] && ip route replace "${ETNET}0/24" dev "$BR" table local_network 2>/dev/null
+            log "monitor: eth0 re-attached to $BR"
+        fi
+    fi
+    return 0
+}
+
+# ---------- 生命周期: start / teardown_bridge / stop / status ----------
 start() {
-    # 幂等: 已在跑则跳过
-    ip link show $BR >/dev/null 2>&1 && { log "bridge $BR already up"; return 0; }
+    # 幂等: 已在跑则补检规则并平滑重载 dnsmasq (便于升级新配置不断网)
+    if ip link show "$BR" >/dev/null 2>&1; then
+        log "bridge $BR already up, syncing rules"
+        DM_RESTARTED=0
+        ensure_v4_dataplane start
+        ensure_v6_dataplane start
+        [ "$DM_RESTARTED" -eq 0 ] && [ -x "$DM" ] && restart_own_dnsmasq
+        return 0
+    fi
 
     if ! wait_hotspot; then
         log "hotspot not ready yet (boot early?) - daemon will retry"
@@ -182,384 +642,244 @@ start() {
     fi
 
     log "creating bridge $BR"
-    ip link add $BR type bridge || { log "ERROR: bridge create failed"; return 1; }
+    ip link add "$BR" type bridge || { log "ERROR: bridge create failed"; return 1; }
 
-    # 锁桥 MAC = wlan0 MAC (关键: 防 eth0 入桥后桥 MAC 重选 → EthernetTracker 重置抖动)
-    WMAC=$(cat /sys/class/net/wlan0/address)
-    ip link set $BR address "$WMAC"
-    ip link set $BR up
+    # 锁桥 MAC = wlan0 MAC (防 eth0 入桥后桥 MAC 重选 → EthernetTracker 重置抖动)
+    WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null)
+    [ -n "$WMAC" ] && ip link set "$BR" address "$WMAC"
+    echo 0 > "/proc/sys/net/ipv6/conf/$BR/accept_ra" 2>/dev/null
+    echo 0 > "/proc/sys/net/ipv6/conf/$BR/autoconf" 2>/dev/null
+    ip link set "$BR" up
+
+    # 从属口先禁 v6 再入桥
+    echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
+    echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null
 
     # wlan0 入桥 + 挪 IP
-    ip link set wlan0 master $BR
-    ip addr del $BR_IP/24 dev wlan0 2>/dev/null
-    ip addr add $BR_IP/24 dev $BR
+    ip link set wlan0 master "$BR"
+    ip addr del "$BR_IP/24" dev wlan0 2>/dev/null
+    ip addr add "$BR_IP/24" dev "$BR"
 
-    # eth0 入桥 (若存在/UP)
-    ip link show eth0 >/dev/null 2>&1 && ip link set eth0 master $BR
+    # eth0 入桥 (若存在)
+    ip link show eth0 >/dev/null 2>&1 && ip link set eth0 master "$BR"
 
-    # DHCP: dnsmasq 专服 br0 (与框架失明 DHCP 共存); conf 含 DNS(53)+劫持
+    # DHCP/DNS 启动 (若已有残留旧实例先清理)
     if [ -x "$DM" ]; then
-        [ -f "$MODDIR/dnsmasq.hosts.conf" ] || echo "# 域名劫持条目: address=/域名/IP" > "$MODDIR/dnsmasq.hosts.conf"
-        "$DM" --conf-file="$CONF"
+        kill_own_dnsmasq
+        start_own_dnsmasq
         log "dnsmasq started rc=$?"
-        # DNS 劫持豁免: 发往 br0 IP 的 53 查询直达本机 dnsmasq(绕过 Clash 的 CLASH_DNS REDIRECT)
-        iptables -t nat -C CLASH_DNS -d $BR_IP -p udp -m udp --dport 53 -j RETURN 2>/dev/null || \
-            iptables -t nat -I CLASH_DNS 1 -d $BR_IP -p udp -m udp --dport 53 -j RETURN
-        iptables -t nat -C CLASH_DNS -d $BR_IP -p tcp -m tcp --dport 53 -j RETURN 2>/dev/null || \
-            iptables -t nat -I CLASH_DNS 1 -d $BR_IP -p tcp -m tcp --dport 53 -j RETURN
     else
         log "WARN: $DM missing, no DHCP"
     fi
 
-    # 路由/转发
-    ip rule add pref $RULE_PREF iif $BR lookup $WAN 2>/dev/null
-    # v1.9: 幂等插入 (-C 先查再插, 重启残留/堆叠防护)
-    iptables -C tetherctrl_FORWARD -i $BR -o $WAN -j ACCEPT 2>/dev/null || \
-        iptables -I tetherctrl_FORWARD 1 -i $BR -o $WAN -j ACCEPT
-    iptables -C tetherctrl_FORWARD -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
-        iptables -I tetherctrl_FORWARD 1 -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT
-    # 关键: 修 local_network 表黑洞 (框架残留 wlan0 静态路由)
-    ip route replace $BR_NET dev $BR table local_network
-    # eth0 随机段路由也指回 br0 (框架把它配在 eth0 上, 桥内无害但表项要一致)
-    ETNET=$(ip -4 addr show eth0 2>/dev/null | grep -oE "inet 192\.168\.[0-9]+\." | head -1 | cut -d" " -f2)
-    [ -n "$ETNET" ] && ip route replace ${ETNET}0/24 dev $BR table local_network 2>/dev/null
-
-    # IPv6: 蜂窝 /64 挂 br0 + RA (dnsmasq conf 已有 enable-ra/constructor:br0)
-    # 先关闭桥从属口 v6 栈: 框架 RouterAdvertisementDaemon 从 wlan0 LL 发冲突 RA
-    # (br0 与 wlan0 同 LL → 手机判定路由器抖动拒绝 SLAAC), 关掉后 br0 成为唯一 RA 源
-    echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
-    echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null
-    V6P=$(cellular_v6_prefix)
-    if [ -n "$V6P" ]; then
-        V6NET="${V6P}::"
-        log "cellular v6 prefix = ${V6P}/64 (运营商无关自动推导; KANO_V6_PREFIX 可覆盖)"
-        ip addr add ${V6NET}1/64 dev $BR 2>/dev/null
-        # 刷新 dnsmasq 使 RA 拾取新前缀 (TERM+KILL 双发, 防 REUSEPORT 双活竞态)
-        [ -f "$PIDF" ] && { kill "$(cat "$PIDF")" 2>/dev/null; kill -9 "$(cat "$PIDF")" 2>/dev/null; sleep 1; }
-        "$DM" --conf-file="$CONF" 2>>"$LOG"
-        ip -6 rule add pref $RULE_PREF iif $BR lookup $WAN 2>/dev/null
-        ip6tables -I FORWARD 1 -i $BR -o $WAN -j ACCEPT
-        ip6tables -I FORWARD 1 -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT
-        # 关键: sipa_eth0 表的 v6 /64 静态路由会把回程甩回蜂窝口(手机v6 TCP卡SYN_RECV), 指向 br0
-        ip -6 route replace ${V6NET}/64 dev $BR table $WAN 2>/dev/null
-        # 删 sipa 表的 kernel 连接路由(同段双挂的副产物): 它 metric 256 抢道, NS 从蜂窝口发出永远无解
-        # — F50 无此问题的原因是它的固件只在 br0 配 /64(ZTE 定制), 我们双挂必须删
-        ip -6 route del ${V6NET}/64 dev $WAN proto kernel table $WAN 2>/dev/null
-        # main 表也要有 (回程路由查找)
-        ip -6 route replace ${V6NET}/64 dev $BR 2>/dev/null
-        # 回程三表补全: iif sipa_eth0 的回程包按 rule 18000/19000/20000 查 legacy_system/legacy_network/local_network
-        # 框架拆 wlan0 v6 时会清空这些表的 v6 → 回程 Network unreachable 全黑洞 (最终真凶)
-        for T in local_network legacy_system legacy_network; do
-            ip -6 route replace ${V6NET}/64 dev $BR table $T 2>/dev/null
-        done
-        # proxy NDP: 手机 SLAAC 地址在蜂窝 /64 内但不在蜂窝链路上, 运营商 NS 无人应答 → 回程黑洞
-        # (IPv6 版 ARP 代理, F50 固件内置, 手工复刻) — 把 br0 上学到的该前缀邻居全部代理到蜂窝口
-        # v1.8 修: 旧写法把前缀里的冒号全删了再拼正则(^2408840081[0-9a-f:]*), 与地址文本永不匹配 → 播种恒为空
-        echo 1 > /proc/sys/net/ipv6/conf/$WAN/proxy_ndp 2>/dev/null
-        for A in $(ip -6 neigh show dev $BR 2>/dev/null | awk '$1 ~ /:/ && $1 !~ /^fe80/ {print $1}'); do
-            v6_in_prefix "$A" "$V6P" && ip -6 neigh replace proxy $A dev $WAN 2>/dev/null
-        done
-        # WG_ROUTE mangle 链绑 -i wlan0, 桥后 iif=br0 绕过 → 补 br0 入口(kano_wireguard 内网分流)
-        iptables -t mangle -C PREROUTING -i $BR -j WG_ROUTE_wg0 2>/dev/null || \
-            iptables -t mangle -I PREROUTING 1 -i $BR -j WG_ROUTE_wg0
-        log "ipv6 up: ${V6NET}1/64 on $BR, RA enabled"
-    else
-        log "WARN: no cellular v6 prefix found, skip v6"
-    fi
+    # IPv4 + IPv6 数据面统一配置
+    ensure_v4_dataplane start
+    ensure_v6_dataplane start
 
     log "bridge up: $BR=$BR_IP wlan0+eth0 members, DHCP=88.50-150"
     return 0
 }
 
-stop() {
-    # 杀 dnsmasq (精确 pid, 绝不 pkill -f)
-    if [ -f "$PIDF" ]; then
-        kill "$(cat "$PIDF")" 2>/dev/null
-        rm -f "$PIDF"
-    fi
-    # 清 DNS 劫持豁免规则
-    iptables -t nat -D CLASH_DNS -d $BR_IP -p udp -m udp --dport 53 -j RETURN 2>/dev/null
-    iptables -t nat -D CLASH_DNS -d $BR_IP -p tcp -m tcp --dport 53 -j RETURN 2>/dev/null
-    # 杀守护
-    [ -f "$MODDIR/daemon.pid" ] && { kill "$(cat "$MODDIR/daemon.pid")" 2>/dev/null; rm -f "$MODDIR/daemon.pid"; }
+# 仅拆桥与清规则, 绝不杀守护进程 (供守护内部重建与 stop 共用)
+teardown_bridge() {
+    kill_own_dnsmasq
+    # 清 DNS 劫持豁免与 WG 分流规则
+    iptables -t nat -D CLASH_DNS -d "$BR_IP" -p udp -m udp --dport 53 -j RETURN 2>/dev/null
+    iptables -t nat -D CLASH_DNS -d "$BR_IP" -p tcp -m tcp --dport 53 -j RETURN 2>/dev/null
+    iptables -t mangle -D PREROUTING -i "$BR" -j WG_ROUTE_wg0 2>/dev/null
     # 还原从属口 v6
     echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
     echo 0 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null
-    # 清 v6
-    ip -6 rule del pref $RULE_PREF iif $BR lookup $WAN 2>/dev/null
-    ip6tables -D FORWARD -i $BR -o $WAN -j ACCEPT 2>/dev/null
-    ip6tables -D FORWARD -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+    # 清 v6 规则与显式路由
+    ip -6 rule del pref "$RULE_PREF" iif "$BR" lookup "$WAN" 2>/dev/null
+    ip6tables -D FORWARD -i "$BR" -o "$WAN" -j ACCEPT 2>/dev/null
+    ip6tables -D FORWARD -i "$WAN" -o "$BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+    for T in "$WAN" local_network legacy_system legacy_network; do
+        for R in $(ip -6 route show table "$T" 2>/dev/null | awk -v br="$BR" '$0 ~ ("dev " br "([ \t]|$)") {print $1}'); do
+            ip -6 route del "$R" dev "$BR" table "$T" 2>/dev/null
+        done
+    done
     # 拆桥还原
     ip link set wlan0 nomaster 2>/dev/null
     ip link set eth0 nomaster 2>/dev/null
-    ip link del $BR 2>/dev/null
+    ip link del "$BR" 2>/dev/null
     # 还 88.1 给框架
-    ip -4 addr show wlan0 | grep -q "inet $BR_IP" || ip addr add $BR_IP/24 dev wlan0 2>/dev/null
-    # 清规则
-    ip rule del pref $RULE_PREF iif $BR lookup $WAN 2>/dev/null
-    iptables -D tetherctrl_FORWARD -i $BR -o $WAN -j ACCEPT 2>/dev/null
-    iptables -D tetherctrl_FORWARD -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+    ip -4 addr show wlan0 2>/dev/null | grep -q "inet $BR_IP/" || ip addr add "$BR_IP/24" dev wlan0 2>/dev/null
+    # 清 v4 规则
+    ip rule del pref "$RULE_PREF" iif "$BR" lookup "$WAN" 2>/dev/null
+    iptables -D tetherctrl_FORWARD -i "$BR" -o "$WAN" -j ACCEPT 2>/dev/null
+    iptables -D tetherctrl_FORWARD -i "$WAN" -o "$BR" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+}
+
+stop() {
+    # 先停外部守护 (绝不杀自身 $$)
+    kill_other_daemons
+    if [ -f "$MODDIR/daemon.pid" ]; then
+        DPID=$(cat "$MODDIR/daemon.pid" 2>/dev/null)
+        [ "$DPID" != "$$" ] && rm -f "$MODDIR/daemon.pid"
+    fi
+    teardown_bridge
     log "bridge removed, restored to stock"
 }
 
 status() {
     echo "== bridge =="
-    ip -d link show $BR 2>/dev/null | head -2 || echo "$BR not exists"
-    ip -4 addr show $BR 2>/dev/null | grep inet
-    echo "wlan0 master: $(ip -d link show wlan0 | grep -oE 'master [a-z0-9]+' || echo none)"
-    echo "eth0 master: $(ip -d link show eth0 | grep -oE 'master [a-z0-9]+' || echo none)"
+    ip -d link show "$BR" 2>/dev/null | head -2 || echo "$BR not exists"
+    ip -4 addr show "$BR" 2>/dev/null | grep inet
+    ip -6 addr show "$BR" 2>/dev/null | grep "scope global"
+    echo "wan v6 prefix: $(cellular_v6_prefix)"
+    echo "wlan0 master: $(ip -d link show wlan0 2>/dev/null | grep -oE 'master [a-z0-9]+' || echo none)"
+    echo "eth0 master: $(ip -d link show eth0 2>/dev/null | grep -oE 'master [a-z0-9]+' || echo none)"
+    echo "== processes =="
+    echo "dnsmasq pids: $(own_dnsmasq_pids | tr '\n' ' ')"
+    echo "daemon pidfile: $(cat "$MODDIR/daemon.pid" 2>/dev/null || echo none)"
     echo "== dhcp =="
     [ -f "$MODDIR/leases" ] && cat "$MODDIR/leases" || echo "(no leases file)"
-    echo "== forward counters =="
+    echo "== forward counters (v4) =="
     iptables -L tetherctrl_FORWARD -v -n 2>/dev/null | head -4
+    echo "== forward counters (v6) =="
+    ip6tables -L FORWARD -v -n 2>/dev/null | head -4
+    echo "== v6 local_network =="
+    ip -6 route show table local_network 2>/dev/null | head -6
     echo "== clients (neigh) =="
-    ip neigh show dev $BR 2>/dev/null | head -6
+    ip neigh show dev "$BR" 2>/dev/null | head -6
     echo "== hotspot =="
     if [ -n "$(pidof hostapd)" ]; then echo "hostapd running (pid $(pidof hostapd))"; else echo "hostapd DOWN"; fi
     [ -f "$MODDIR/hsguard.state" ] && { echo "hsguard: $(cat "$MODDIR/hsguard.state")"; }
 }
 
-# 健康自检+自愈 (供 cron/常驻调用): 桥没了重建, MAC 被抢修回
-monitor() {
-    # v1.7: 热点守护最优先 — 热点死了一切白搭
-    hotspot_guard
-    # v1.9: v4 转发放行规则自愈 — 框架 netd 重建 tetherctrl_* 链会冲掉我们的 ACCEPT,
-    # 链尾 DROP 吞掉全部客户端 v4 流量(2026-10-17 子路由断网事故根因)。
-    # 指纹: iptables -L tetherctrl_FORWARD -v 里链尾 DROP 计数持续增长。
-    if ! iptables -C tetherctrl_FORWARD -i $BR -o $WAN -j ACCEPT 2>/dev/null; then
-        iptables -I tetherctrl_FORWARD 1 -i $BR -o $WAN -j ACCEPT
-        log "monitor: tetherctrl v4 FORWARD rule re-added (framework rebuilt chain)"
+# ---------- 无阻塞自旋采样 (跨轮次比对, 零 sleep 阻塞) ----------
+check_own_spin() {
+    [ "$DAEMON_MODE" -eq 1 ] || return 0
+    MPID=$(own_dnsmasq_pids | head -1)
+    if [ -z "$MPID" ] || ! kill -0 "$MPID" 2>/dev/null; then
+        OWN_PREV_PID=""; OWN_SPIN_HITS=0
+        return 0
     fi
-    if ! iptables -C tetherctrl_FORWARD -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
-        iptables -I tetherctrl_FORWARD 1 -i $WAN -o $BR -m state --state RELATED,ESTABLISHED -j ACCEPT
-        log "monitor: tetherctrl v4 return rule re-added"
-    fi
-    # v1.9: 分流规则同样会被框架清掉 (v6 客户端在此情况下也会断)
-    # 注意: ip rule show 打印 "21000:\tfrom all iif br0 lookup sipa_eth0" — 无 "pref" 关键字,
-    # 匹配器必须对齐真实输出格式(历史死代码教训: 拼出来的匹配器要拿真实样本验过)
-    ip rule show 2>/dev/null | grep -q "^$RULE_PREF:.*iif $BR lookup $WAN" || {
-        ip rule add pref $RULE_PREF iif $BR lookup $WAN 2>/dev/null
-        log "monitor: ip rule $RULE_PREF re-added"
-    }
-    # v1.9: v6 分流规则同样处理 (v6 版打印同格式)
-    ip -6 rule show 2>/dev/null | grep -q "^$RULE_PREF:.*iif $BR lookup $WAN" || {
-        ip -6 rule add pref $RULE_PREF iif $BR lookup $WAN 2>/dev/null
-        log "monitor: v6 ip rule $RULE_PREF re-added"
-    }
-    # v1.9: 框架幽灵重配 wlan0 v4 (start 后 netd 重断言 tethering) — 删除连带 kernel 路由一起消失
-    ip -4 addr show wlan0 2>/dev/null | grep -q "inet $BR_IP" && {
-        ip addr del $BR_IP/24 dev wlan0 2>/dev/null
-        log "monitor: ghost v4 on wlan0 removed"
-    }
-    if ! ip link show $BR >/dev/null 2>&1; then
-        log "monitor: bridge lost, restarting"
-        stop 2>/dev/null
-        start
-        return
-    fi
-    # MAC 校验
-    WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null)
-    BRMAC=$(cat /sys/class/net/$BR/address 2>/dev/null)
-    if [ -n "$WMAC" ] && [ -n "$BRMAC" ] && [ "$WMAC" != "$BRMAC" ]; then
-        log "monitor: br MAC drifted ($BRMAC != $WMAC), fixing"
-        ip link set $BR address "$WMAC"
-    fi
-    # DHCP 进程存活 — 按 cmdline 扫描而非 pidfile (v1.6 事故: 重拉失败时 dnsmasq 未写 pidfile 即退出
-    # → pidfile 缺失 → 旧的 [ -f pidfile ]&&!kill-0 判据永远为假 → 永久无人重拉 → RA 停发 v6 黑洞)
-    # 任何一轮发现没有活着的自家 dnsmasq 就重拉; 重拉失败(如旧实例端口未释放的 EADDRINUSE 瞬态)
-    # 记 WARN, 下一轮(15s)自动重试 — 自愈闭环不依赖单次成功
-    if ! ps -A -o ARGS 2>/dev/null | grep -v grep | grep -q "conf-file=$CONF"; then
-        rm -f "$PIDF"
-        if "$DM" --conf-file="$CONF" 2>>"$LOG"; then
-            log "monitor: dnsmasq respawned (scan-based)"
-        else
-            log "monitor: WARN dnsmasq start failed, will retry next round"
-        fi
-    fi
-    # 自家 dnsmasq 自旋检测+重拉 (2026-10-13 二次事故: v6前缀变更重拉的实例进入用户态自旋 103%)
-    # 签名: 5s 内 CPU≥400 ticks 且 volΔ=0 且 syscrΔ=0 → 用户态死循环 (健康 dnsmasq 的 poll() 主循环
-    # 周期唤醒必有 vol 增量, 任何真实 DNS 业务必有 syscr 增量; 空闲时 CPU≈0 不满足第一条).
-    # 对自家进程单轮确认即 kill -9 (SIGTERM 对自旋进程无效 — 它不回 poll 也就不处理信号) + 重拉.
-    # 新实例若再自旋, 下一轮 monitor (≈20s 后) 再杀再拉, 自愈循环.
-    if [ -f "$PIDF" ]; then
-        MPID=$(cat "$PIDF" 2>/dev/null)
-        if [ -n "$MPID" ] && kill -0 "$MPID" 2>/dev/null; then
-            MT1=$(awk '{print $14+$15}' /proc/$MPID/stat 2>/dev/null)
-            MV1=$(awk '/^voluntary_ctxt_switches/ {print $2}' /proc/$MPID/status 2>/dev/null)
-            MR1=$(awk '/^syscr/ {print $2}' /proc/$MPID/io 2>/dev/null)
-            sleep 5
-            MT2=$(awk '{print $14+$15}' /proc/$MPID/stat 2>/dev/null)
-            MV2=$(awk '/^voluntary_ctxt_switches/ {print $2}' /proc/$MPID/status 2>/dev/null)
-            MR2=$(awk '/^syscr/ {print $2}' /proc/$MPID/io 2>/dev/null)
-            if [ -n "$MT1" ] && [ -n "$MT2" ] && [ -n "$MV1" ] && [ -n "$MV2" ] && [ -n "$MR1" ] && [ -n "$MR2" ] \
-               && [ "$((MT2-MT1))" -ge 400 ] \
-               && [ "$((MV2-MV1))" -eq 0 ] && [ "$((MR2-MR1))" -eq 0 ]; then
-                log "monitor: own dnsmasq pid=$MPID userland spin detected, kill -9 + respawn"
-                kill -9 "$MPID" 2>/dev/null
-                rm -f "$PIDF"
-                sleep 1
-                "$DM" --conf-file="$CONF" 2>>"$LOG"
+    NOW_UP=$(uptime_sec)
+    MT=$(awk '{print $14+$15}' "/proc/$MPID/stat" 2>/dev/null)
+    MV=$(awk '/^voluntary_ctxt_switches/ {print $2}' "/proc/$MPID/status" 2>/dev/null)
+    MR=$(awk '/^syscr/ {print $2}' "/proc/$MPID/io" 2>/dev/null)
+    if [ -n "$MT" ] && [ -n "$MV" ] && [ -n "$MR" ] && [ "$MPID" = "$OWN_PREV_PID" ] && [ -n "$OWN_PREV_UP" ]; then
+        DT=$((NOW_UP - OWN_PREV_UP))
+        if [ "$DT" -ge 4 ] && [ "$DT" -le 30 ]; then
+            if [ $((MT - OWN_PREV_T)) -ge $((DT * 80)) ] && [ $((MV - OWN_PREV_V)) -eq 0 ] && [ $((MR - OWN_PREV_R)) -eq 0 ]; then
+                OWN_SPIN_HITS=$((OWN_SPIN_HITS + 1))
+                if [ "$OWN_SPIN_HITS" -ge 2 ]; then
+                    log "monitor: own dnsmasq pid=$MPID userland spin detected (${DT}s ticks=$((MT - OWN_PREV_T))), kill -9 + respawn"
+                    restart_own_dnsmasq
+                    OWN_PREV_PID=""; OWN_SPIN_HITS=0
+                    return 0
+                fi
+            else
+                OWN_SPIN_HITS=0
             fi
         fi
+    else
+        OWN_SPIN_HITS=0
     fi
-    # local_network 表黑洞复发检查
-    ip route show table local_network 2>/dev/null | grep -q "$BR_NET dev wlan0" && {
-        ip route replace $BR_NET dev $BR table local_network
-        log "monitor: local_network route fixed"
-    }
-    # v6 前缀变化检测 (蜂窝重拨后前缀会变)
-    V6P=$(cellular_v6_prefix)
-    V6BR=$(v6_prefix_of $BR)
-    if [ -n "$V6P" ] && [ "$V6P" != "$V6BR" ]; then
-        log "monitor: v6 prefix changed ($V6BR -> $V6P), refreshing"
-        [ -n "$V6BR" ] && ip addr del ${V6BR}::1/64 dev $BR 2>/dev/null
-        ip addr add ${V6P}::1/64 dev $BR 2>/dev/null
-        # TERM+KILL 双发: 纯 TERM 杀不死自旋实例(不处理信号), 旧实例不死与新实例同抢 REUSEPORT
-        # — 2026-10-13 事故疑似触发路径 (重拉出的新实例进用户态自旋)
-        [ -f "$PIDF" ] && { kill "$(cat "$PIDF")" 2>/dev/null; kill -9 "$(cat "$PIDF")" 2>/dev/null; sleep 1; }
-        "$DM" --conf-file="$CONF" 2>>"$LOG"
-    fi
-    # 框架 v6 复活清理: 客户端重连会触发 IPv6TetheringCoordinator 把蜂窝 /64 挂回 wlan0
-    # (同 LL 源双 RA → 手机判定路由器抖动拒绝 SLAAC); disable_ipv6 兜底: 若框架重开 v6 再关
-    W6=$(ip -6 addr show wlan0 2>/dev/null | grep "scope global" | awk '{print $2}')
-    if [ -n "$W6" ] || [ "$(cat /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null)" != "1" ]; then
-        [ "$(cat /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null)" != "1" ] && {
-            echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
-            echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null
-            log "monitor: slave v6 re-disabled"
-        }
-        [ -n "$W6" ] && {
-            log "monitor: framework v6 resurrected on wlan0 ($W6), removing"
-            ip -6 addr del "$W6" dev wlan0 2>/dev/null
-            P6=$(v6_prefix_of_addr "$W6")
-            ip -6 route del ${P6}::/64 dev wlan0 table 1032 2>/dev/null
-            ip -6 route replace ${P6}::/64 dev $BR table local_network 2>/dev/null
-        }
-    fi
-    # proxy NDP 跟随: 客户端新 SLAAC 地址自动代理(前缀内 br0 邻居 → sipa proxy)
-    echo 1 > /proc/sys/net/ipv6/conf/$WAN/proxy_ndp 2>/dev/null
-    V6P2=$(v6_prefix_of $BR)
-    if [ -n "$V6P2" ]; then
-        # 来源1: br0 邻居表(已解析的)
-        for A in $(ip -6 neigh show dev $BR 2>/dev/null | awk '$1 ~ /:/ && $1 !~ /^fe80/ {print $1}'); do
-            v6_in_prefix "$A" "$V6P2" && {
-                ip -6 neigh show proxy dev $WAN 2>/dev/null | grep -q "$A" || ip -6 neigh replace proxy $A dev $WAN 2>/dev/null
-            }
-        done
-        # 来源2: conntrack 流的 src(隐私地址发包先于邻居解析 — 主动补, 消除黑洞窗口)
-        for A in $(grep "^ipv6" /proc/net/nf_conntrack 2>/dev/null | grep -oE "src=[0-9a-f:]{4,}" | cut -d= -f2 | grep -v "^fe80"); do
-            v6_in_prefix "$A" "$V6P2" && {
-                ip -6 neigh show proxy dev $WAN 2>/dev/null | grep -q "$A" || { ip -6 neigh replace proxy $A dev $WAN 2>/dev/null; log "monitor: proxy NDP +$A (from conntrack)"; }
-            }
-        done
-    fi
-    # sipa 表 kernel 连接路由复发压制(同段双挂副产物, 会抢道使 NS 发错口)
-    # v1.8 修: 旧写法 grep "${V6P:-2408}/64"(前缀少一个冒号) 与 iproute2 打印的 "前缀::/64" 不匹配 → 压制恒不触发
-    if [ -n "$V6P" ]; then
-        ip -6 route show table $WAN 2>/dev/null | grep -q "${V6P}::/64 dev $WAN proto kernel" && {
-            ip -6 route del ${V6P}::/64 dev $WAN proto kernel table $WAN 2>/dev/null
-            log "monitor: sipa kernel v6 route re-suppressed (${V6P}/64)"
-        }
-    fi
-    # 回程三表 v6 路由复发(框架动作会清空)
-    V6P3=$(v6_prefix_of $BR)
-    if [ -n "$V6P3" ]; then
-        for T in local_network legacy_system legacy_network; do
-            ip -6 route show table $T 2>/dev/null | grep -q "dev $BR" || {
-                ip -6 route replace ${V6P3}::/64 dev $BR table $T 2>/dev/null
-                log "monitor: reply table $T v6 refilled"
-            }
-        done
-    fi
-    # local_network v6 指向 wlan0 的复发 (v1.8: 不再按 2408 认前缀 —— 取表内第一条非 fe80/ULA 的 v6 路由, 自带 /64)
-    P6W=$(ip -6 route show table local_network 2>/dev/null | awk '$1 ~ /:/ && $1 !~ /^fe80/ && $1 !~ /^f[cd]/ {print $1; exit}')
-    [ -n "$P6W" ] && ip -6 route show table local_network | grep -q "dev wlan0" && {
-        ip -6 route replace $P6W dev $BR table local_network 2>/dev/null
-        log "monitor: local_network v6 route fixed ($P6W)"
-    }
+    OWN_PREV_PID="$MPID"; OWN_PREV_T="$MT"; OWN_PREV_V="$MV"; OWN_PREV_R="$MR"; OWN_PREV_UP="$NOW_UP"
 }
 
-# 厂商 dns_tether dnsmasq 自旋防护 (2026-10-13 耗电事故)
-# 现象: 厂商 dnsmasq 2.51 (dns_tether 用户, netd 子进程) 开机竞态下进入纯用户态死循环,
-#       ~100% 单核空转 (syscall=running, 读syscall=0, UDP收发=0), 桥设备的耗电主因.
-# 判定: 5s 采样, CPU 高占用 (delta≥400 ticks) 且 本进程 voluntary_ctxt_switches 增量=0
-#       且 本进程读syscall(syscr)增量=0 → 唯一解释 = 用户态死循环.
-#       正常 dnsmasq 主循环是 poll(): 无论闲忙每请求必产生 voluntary 切换, DNS 洪峰也不例外.
-#       (v1 初版用"全局UDP增量=0"作证据 — 背景UDP杂音(ssh/系统)必破坏判定, 永远杀不掉真目标, 已废弃)
-#       注: 无 CPU delta 上限 — 实测自旋 delta=500~503(含调度抖动), 写上限必漏杀; 防误杀靠 voluntary/syscr=0 + cmdline 复验
-# 动作: 连续 2 轮命中 (间隔 15s) 才 kill, 精确 pid, kill 前再验 cmdline 仍是 dnsmasq (防 PID 处用误杀).
-#       绝不 pkill, 绝不碰自家 dnsmasq (root 用户, conf-file=kano_bridge).
-# 状态: spin.state 记连续命中轮数, 任一轮未命中即清零
+# 厂商 dns_tether dnsmasq 用户态自旋防护 (连续 3 轮×5s≈15s 确认后精准击杀)
 spinwatch() {
-    # 扫描候选: dns_tether 用户的 dnsmasq — 跳过僵尸 (netd 不回收的僵尸永远排首, 不跳则永久失明)
+    [ "$DAEMON_MODE" -eq 1 ] || return 0
     SPIN_PID=""
     for P in $(ps -A -o USER:12,PID,ARGS 2>/dev/null | awk '$1=="dns_tether" && /dnsm/ && !/awk/ {print $2}'); do
-        [ "$(awk '{print $3}' /proc/$P/stat 2>/dev/null)" = "Z" ] && continue
+        [ "$(awk '{print $3}' "/proc/$P/stat" 2>/dev/null)" = "Z" ] && continue
         SPIN_PID=$P
         break
     done
     if [ -z "$SPIN_PID" ]; then
-        rm -f "$MODDIR/spin.state"
+        VEN_PREV_PID=""; VEN_SPIN_HITS=0
         return 0
     fi
-    T1=$(awk '{print $14+$15}' /proc/$SPIN_PID/stat 2>/dev/null)
-    V1=$(awk '/^voluntary_ctxt_switches/ {print $2}' /proc/$SPIN_PID/status 2>/dev/null)
-    R1=$(awk '/^syscr/ {print $2}' /proc/$SPIN_PID/io 2>/dev/null)
-    sleep 5
-    T2=$(awk '{print $14+$15}' /proc/$SPIN_PID/stat 2>/dev/null)
-    V2=$(awk '/^voluntary_ctxt_switches/ {print $2}' /proc/$SPIN_PID/status 2>/dev/null)
-    R2=$(awk '/^syscr/ {print $2}' /proc/$SPIN_PID/io 2>/dev/null)
-    if [ -n "$T1" ] && [ -n "$T2" ] && [ -n "$V1" ] && [ -n "$V2" ] && [ -n "$R1" ] && [ -n "$R2" ] \
-       && [ "$((T2-T1))" -ge 400 ] \
-       && [ "$((V2-V1))" -eq 0 ] && [ "$((R2-R1))" -eq 0 ]; then
-        SPIN_COUNT=$(cat "$MODDIR/spin.state" 2>/dev/null || echo 0)
-        case "$SPIN_COUNT" in ''|*[!0-9]*) SPIN_COUNT=0 ;; esac
-        SPIN_COUNT=$((SPIN_COUNT+1))
-        echo "$SPIN_COUNT" > "$MODDIR/spin.state"
-        if [ "$SPIN_COUNT" -ge 2 ]; then
-            if grep -q "dnsmasq" /proc/$SPIN_PID/cmdline 2>/dev/null; then
-                kill "$SPIN_PID" 2>/dev/null \
-                    && log "spinwatch: killed dns_tether dnsmasq pid=$SPIN_PID (userland spin, round $SPIN_COUNT)"
+    NOW_UP=$(uptime_sec)
+    VT=$(awk '{print $14+$15}' "/proc/$SPIN_PID/stat" 2>/dev/null)
+    VV=$(awk '/^voluntary_ctxt_switches/ {print $2}' "/proc/$SPIN_PID/status" 2>/dev/null)
+    VR=$(awk '/^syscr/ {print $2}' "/proc/$SPIN_PID/io" 2>/dev/null)
+    if [ -n "$VT" ] && [ -n "$VV" ] && [ -n "$VR" ] && [ "$SPIN_PID" = "$VEN_PREV_PID" ] && [ -n "$VEN_PREV_UP" ]; then
+        DT=$((NOW_UP - VEN_PREV_UP))
+        if [ "$DT" -ge 4 ] && [ "$DT" -le 30 ]; then
+            if [ $((VT - VEN_PREV_T)) -ge $((DT * 80)) ] && [ $((VV - VEN_PREV_V)) -eq 0 ] && [ $((VR - VEN_PREV_R)) -eq 0 ]; then
+                VEN_SPIN_HITS=$((VEN_SPIN_HITS + 1))
+                if [ "$VEN_SPIN_HITS" -ge 3 ]; then
+                    if tr '\0' ' ' < "/proc/$SPIN_PID/cmdline" 2>/dev/null | grep -q "dnsmasq"; then
+                        kill "$SPIN_PID" 2>/dev/null
+                        kill -9 "$SPIN_PID" 2>/dev/null
+                        log "spinwatch: killed dns_tether dnsmasq pid=$SPIN_PID (userland spin, round $VEN_SPIN_HITS)"
+                    fi
+                    VEN_PREV_PID=""; VEN_SPIN_HITS=0
+                    return 0
+                elif [ "$VEN_SPIN_HITS" -eq 1 ]; then
+                    log "spinwatch: dns_tether dnsmasq pid=$SPIN_PID spinning (round 1/3)"
+                fi
+            else
+                VEN_SPIN_HITS=0
             fi
-            rm -f "$MODDIR/spin.state"
-        else
-            log "spinwatch: dns_tether dnsmasq pid=$SPIN_PID spinning (round 1, kill on next confirm)"
         fi
     else
-        rm -f "$MODDIR/spin.state"
+        VEN_SPIN_HITS=0
     fi
-    return 0
+    VEN_PREV_PID="$SPIN_PID"; VEN_PREV_T="$VT"; VEN_PREV_V="$VV"; VEN_PREV_R="$VR"; VEN_PREV_UP="$NOW_UP"
 }
 
-# 守护模式: 后台循环自愈 (桥丢失→重建, 开机早期热点未就绪→等待热点出现后自动建桥)
+# 健康自检+自愈 (供手动 -m 与守护 -d 调用)
+monitor() {
+    # 1) 热点守护最优先
+    hotspot_guard
+
+    # 2) 桥丢失处理: 仅当热点已就绪时重建 (用 teardown_bridge 而非 stop, 绝不杀守护自身!)
+    if ! ip link show "$BR" >/dev/null 2>&1; then
+        if [ -n "$(pidof hostapd)" ] && ip -4 addr show wlan0 2>/dev/null | grep -q "inet $BR_IP/"; then
+            log "monitor: bridge missing and hotspot ready, building"
+            teardown_bridge >/dev/null 2>&1
+            start
+        fi
+        return
+    fi
+
+    # 3) 从属口逃逸检查 (优先原地重新入桥, 不断有线与 dnsmasq)
+    ensure_bridge_slaves || return
+
+    # 4) MAC 校验
+    WMAC=$(cat /sys/class/net/wlan0/address 2>/dev/null)
+    BRMAC=$(cat "/sys/class/net/$BR/address" 2>/dev/null)
+    if [ -n "$WMAC" ] && [ -n "$BRMAC" ] && [ "$WMAC" != "$BRMAC" ]; then
+        log "monitor: br MAC drifted ($BRMAC != $WMAC), fixing"
+        ip link set "$BR" address "$WMAC" 2>/dev/null
+    fi
+
+    # 5) IPv4 数据面规则自愈 (tetherctrl_FORWARD / ip rule 21000 / local_network / wlan0 幽灵 v4)
+    ensure_v4_dataplane monitor
+
+    # 6) 自家 dnsmasq 存活检测 (按 cmdline 扫描) + 无阻塞自旋检测
+    if [ -x "$DM" ] && [ -z "$(own_dnsmasq_pids)" ]; then
+        rm -f "$PIDF"
+        if start_own_dnsmasq; then
+            log "monitor: dnsmasq respawned (scan-based)"
+        else
+            log "monitor: WARN dnsmasq start failed, will retry next round"
+        fi
+    else
+        check_own_spin
+    fi
+
+    # 7) IPv6 数据面统一自愈 (前缀同步 / 5 表路由 / ip6tables FORWARD / proxy NDP / 清理幽灵地址)
+    ensure_v6_dataplane monitor
+}
+
+# 守护模式: 单例后台循环自愈 (默认 5s 轮询, 无阻塞自旋采样)
 daemon() {
+    DAEMON_MODE=1
+    # 防双守护并发: 先停掉可能残留的旧守护进程
+    kill_other_daemons
     echo $$ > "$MODDIR/daemon.pid"
-    log "daemon started (pid $$)"
+    log "daemon started (pid $$, poll=${LOOP_INTERVAL}s)"
     while true; do
         monitor >/dev/null 2>&1
-        # 厂商 dns_tether dnsmasq 自旋检测 (含开机早期桥未建阶段, 自旋从开机 +35s 就开始)
         spinwatch >/dev/null 2>&1
-        # 桥还没建且热点已就绪 → 立即补建 (开机早期 -s 失败的自愈路径)
-        if ! ip link show $BR >/dev/null 2>&1; then
-            if [ -n "$(pidof hostapd)" ] && ip -4 addr show wlan0 2>/dev/null | grep -q "inet 192.168.88.1"; then
-                log "daemon: hotspot now ready, building bridge"
-                start >/dev/null 2>&1
-            fi
-        fi
-        # v1.7: 桥在但 wlan0 已逃逸 (hsguard/框架重建热点会重新创建 wlan0, 新口不再是桥成员;
-        # 不重建则双接口各挂 88.1 路由混乱). 复验 3s 排除热点启停瞬态.
-        if ip link show $BR >/dev/null 2>&1; then
-            if [ -n "$(pidof hostapd)" ] && ! ip -d link show wlan0 2>/dev/null | grep -q "master $BR"; then
-                sleep 3
-                if [ -n "$(pidof hostapd)" ] && ! ip -d link show wlan0 2>/dev/null | grep -q "master $BR"; then
-                    log "daemon: wlan0 escaped bridge (hotspot recreated), rebuilding"
-                    stop >/dev/null 2>&1
-                    sleep 2
-                    start >/dev/null 2>&1
-                fi
-            fi
-        fi
-        sleep 15
+        sleep "$LOOP_INTERVAL"
     done
 }
 
