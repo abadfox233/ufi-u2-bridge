@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 生成 kano_bridge UFI Tools 插件 (plugin/bridge_manager_v1.9.js.txt)
+# 生成 kano_bridge UFI Tools 插件 (plugin/bridge_manager_v1.10.js.txt)
 #
 # 用法: python3 gen/gen_bridge_plugin_v13.py
 #   默认从仓库内取源:
@@ -7,7 +7,8 @@
 #     + bin-armv7/hotspotctl.dex (可选, 提取自 UFI Tools App — 见 scripts/extract_hotspotctl.sh)
 #   环境变量:
 #     SRC=<扁平目录>  兼容旧用法: 该目录需含 run.sh/off.sh/dnsmasq.conf/README.md/bin/dnsmasq
-#     OUT=<路径>      输出路径 (默认 plugin/bridge_manager_v1.9.js.txt)
+#     OUT=<路径>      输出路径 (默认 plugin/bridge_manager_v1.10.js.txt)
+#     DIST_OUT=<路径> 同时写出 tar.gz 发行包 (可选)
 #     SKIP_DEX=1      不把 hotspotctl.dex 打进安装包
 #   产物确定性: tar 元数据归零 + 文件顺序固定 + gzip mtime=0 → 重复运行字节一致
 import base64, tarfile, io, os, sys, gzip, hashlib
@@ -15,7 +16,8 @@ import base64, tarfile, io, os, sys, gzip, hashlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SRC = os.environ.get("SRC")
-OUT = os.environ.get("OUT", os.path.join(REPO, "plugin", "bridge_manager_v1.9.js.txt"))
+OUT = os.environ.get("OUT", os.path.join(REPO, "plugin", "bridge_manager_v1.10.js.txt"))
+DIST_OUT = os.environ.get("DIST_OUT", "")
 
 
 # 成员权限(必须显式给对: run.sh 里 `[ -x "$DM" ]` 判定 dnsmasq 可执行, 0644 会让 DHCP/DNS 直接不启动)
@@ -49,19 +51,25 @@ with tarfile.open(fileobj=buf, mode="w") as tf:
         ti.uid = ti.gid = 0
         tf.addfile(ti, io.BytesIO(blob))
 data = gzip.compress(buf.getvalue(), compresslevel=9, mtime=0)
+if DIST_OUT:
+    os.makedirs(os.path.dirname(os.path.abspath(DIST_OUT)), exist_ok=True)
+    with open(DIST_OUT, "wb") as df:
+        df.write(data)
+    print(f"dist written: {DIST_OUT} ({len(data)} bytes)", file=sys.stderr)
 b64 = base64.b64encode(data).decode()
 lines = [b64[i:i+400] for i in range(0, len(b64), 400)]
 pkg_js = "const PKG_B64 = [\n" + ",\n".join("'" + l + "'" for l in lines) + "\n    ].join('')"
 print(f"tar.gz={len(data)}B b64={len(b64)} chars lines={len(lines)} "
       f"sha256={hashlib.sha256(data).hexdigest()[:16]}", file=sys.stderr)
 
-tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
+tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.10.js -->
 //<script>
 (() => {
     // ============================================================
-    // 桥接管理 (kano_bridge) v1.9 — WiFi/有线同网段桥接 (88.0/24, v4+v6) + DNS 劫持管理
-    // 自包含: 内嵌 run.sh/off.sh/dnsmasq.conf/README + dnsmasq 2.90 armv7 静态
-    // v1.9: 内嵌 run.sh v1.9 (v4 转发规则自愈)。v1.2: 新增 DNS 劫持界面 — 增/删劫持条目, 一键重载生效
+    // 桥接管理 (kano_bridge) v1.10 — WiFi/有线同网段桥接 (88.0/24, v4+v6) + DNS 劫持管理
+    // 自包含: 内嵌 run.sh/off.sh/dnsmasq.conf/README + dnsmasq 2.90 armv7 静态 + hotspotctl.dex
+    // v1.10: 内嵌 run.sh v1.10 (修守护自杀/防双开/换基站v6五表同步+ip6tables自愈+br0防幽灵地址+conntrack前导零匹配+5s快速自愈)
+    //        + dnsmasq.conf 缩短 RA/RDNSS 租期至 5m & 运营商无关 DNS; 面板热重载 TERM+KILL 防自旋卡死
     //       劫持语法: address=/域名/IP  (IP 留空=屏蔽域名; 填 :: =屏蔽该域名 IPv6)
     // 规约: createModal+showModal, .actions-buttons+.btn, 300x120ms 等待,
     //       root 检查放点击时, onClose 清定时器, @@EOF@@ 分隔
@@ -84,11 +92,14 @@ tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
     __PKG_B64__
 
     const reloadDns = async () => {
-        // 校验 hosts conf 语法后热重载 dnsmasq (不拆桥不断网)
+        // 校验 hosts conf 语法后热重载 dnsmasq (不拆桥不断网; TERM+KILL 双发防自旋旧实例残留)
         const t = await sh(MOD + '/bin/dnsmasq --test --conf-file=' + MOD + '/dnsmasq.conf 2>&1')
         if (!(t.content || '').includes('syntax check OK')) return { ok: false, err: (t.content || 'conf error').slice(0, 120) }
         const r = await sh(
-            'P=$(cat ' + MOD + '/dnsmasq.pid 2>/dev/null); [ -n "$P" ] && kill $P 2>/dev/null; sleep 1; ' +
+            'P=$(cat ' + MOD + '/dnsmasq.pid 2>/dev/null); ' +
+            '[ -n "$P" ] && { kill $P 2>/dev/null; sleep 1; kill -9 $P 2>/dev/null; }; ' +
+            'for Q in $(ps -A -o PID,ARGS 2>/dev/null | awk \'/conf-file=.*kano_bridge\\/dnsmasq\\.conf/ && !/awk/ {print $1}\'); do kill -9 $Q 2>/dev/null; done; ' +
+            'rm -f ' + MOD + '/dnsmasq.pid; ' +
             MOD + '/bin/dnsmasq --conf-file=' + MOD + '/dnsmasq.conf && echo RELOADED')
         return { ok: (r.content || '').includes('RELOADED'), err: (r.content || '').slice(0, 120) }
     }
@@ -132,16 +143,19 @@ tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
         const r = await sh(
             'INST=no; [ -x ' + MOD + '/bin/dnsmasq ] && INST=yes; ' +
             'BR=no; ip link show br0 >/dev/null 2>&1 && BR=yes; ' +
-            'DM=no; [ -f ' + MOD + '/dnsmasq.pid ] && kill -0 $(cat ' + MOD + '/dnsmasq.pid) 2>/dev/null && DM=yes; ' +
+            'DM=no; ps -A -o ARGS 2>/dev/null | grep -v grep | grep -q "conf-file=' + MOD + '/dnsmasq.conf" && DM=yes; ' +
+            '[ "$DM" = "no" ] && [ -f ' + MOD + '/dnsmasq.pid ] && kill -0 $(cat ' + MOD + '/dnsmasq.pid) 2>/dev/null && DM=yes; ' +
             'Dae=no; [ -f ' + MOD + '/daemon.pid ] && kill -0 $(cat ' + MOD + '/daemon.pid) 2>/dev/null && Dae=yes; ' +
             'HS=no; grep -qF kano_bridge ' + BOOT + ' 2>/dev/null && HS=yes; ' +
-            'V6=$(ip -6 addr show br0 2>/dev/null | grep -m1 "scope global" | awk "{print \$2}" | cut -d/ -f1); ' +
+            'V6=$(ip -6 addr show br0 2>/dev/null | grep -m1 "scope global" | awk \'{print $2}\' | cut -d/ -f1); ' +
             'LC=$(grep -c "192.168.88" ' + MOD + '/leases 2>/dev/null); ' +
             'DNS=no; ss -uln 2>/dev/null | grep -q "192.168.88.1:53" && DNS=yes; ' +
             'HN=$(grep -vc "^#" ' + HOSTS + ' 2>/dev/null); ' +
             'echo "@@EOF@@"; echo "INST=$INST|BR=$BR|DM=$DM|Dae=$Dae|HS=$HS|DNS=$DNS|HN=${HN:-0}|V6=$V6|LC=${LC:-0}"')
         const p = {}
-        const line = (r.content || '').split('@@EOF@@')[1].split('\n').find(l => l.indexOf('INST=') === 0) || ''
+        const parts = (r.content || '').split('@@EOF@@')
+        const tail = parts.length > 1 ? parts[1] : (r.content || '')
+        const line = tail.split('\n').find(l => l.indexOf('INST=') === 0) || ''
         line.split('|').forEach(kv => { const i = kv.indexOf('='); if (i > 0) p[kv.slice(0, i)] = kv.slice(i + 1).trim() })
         return p
     }
@@ -193,7 +207,7 @@ tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
         injectCss()
         const { id, el } = createModal({
             name: 'bridge_manager',
-            title: '桥接管理 · kano_bridge',
+            title: '桥接管理 · kano_bridge v1.10',
             maxWidth: '92%',
             showConfirm: false,
             onClose: () => { if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null } modalOpen = false; return true },
@@ -235,7 +249,7 @@ tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
                         <div class="kbm-log" id="kbm_logbox">(空)</div>
                     </div>
 
-                    <div class="kbm-note">原理: wlan0(AP)+eth0(有线) 二层桥接同网段, dnsmasq 发 DHCPv4+RA(v6)+DNS劫持; Clash 透明代理零冲突; 全内存态, 停止或重启即还原出厂网络。守护 15s 自愈。</div>
+                    <div class="kbm-note">原理: wlan0(AP)+eth0(有线) 二层桥接同网段, dnsmasq 发 DHCPv4+RA(v6)+DNS劫持; Clash 透明代理零冲突; 全内存态, 停止或重启即还原出厂网络。守护 5s 快速自愈。</div>
                 </div>
             `,
         })
@@ -278,7 +292,7 @@ tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
             rows.push(['IPv6', p.V6 ? p.V6.split('::')[0] + '::/64 (SLAAC+RA)' : '(无 — 桥未运行或蜂窝无v6)'])
             rows.push(['DNS劫持', p.DNS === 'yes' ? '生效中 · ' + (p.HN || '0') + ' 条规则' : '(桥未运行)'])
             rows.push(['客户端', (p.LC || '0') + ' 台在线租约'])
-            rows.push(['守护', p.Dae === 'yes' ? '运行中 (15s 自愈)' : '未运行'])
+            rows.push(['守护', p.Dae === 'yes' ? '运行中 (5s 快速自愈)' : '未运行'])
             renderGrid(rows)
             $('#kbm_boot').textContent = '自启: ' + (p.HS === 'yes' ? '开' : '关')
             $('#kbm_hjsub').textContent = (p.DNS === 'yes' ? '● ' : '') + '88.1:53 · ' + (p.HN || '0') + ' 条'
@@ -427,10 +441,11 @@ tpl = r'''<!-- [KANO_PLUGIN_START] 桥接管理_kano_bridge_v1.9.js -->
     mountBtn()
 })()
 //</script>
-<!-- [KANO_PLUGIN_END] 桥接管理_kano_bridge_v1.9.js -->
+<!-- [KANO_PLUGIN_END] 桥接管理_kano_bridge_v1.10.js -->
 '''
 
 out = tpl.replace("__PKG_B64__", pkg_js)
-with open(OUT, "w") as f:
+os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
+with open(OUT, "w", encoding="utf-8", newline="\n") as f:
     f.write(out)
 print(f"plugin written: {OUT} ({len(out)} bytes)", file=sys.stderr)

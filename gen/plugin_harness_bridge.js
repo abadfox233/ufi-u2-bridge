@@ -101,9 +101,9 @@ global.runShellWithRoot = async (cmd) => {
   if (/run\.sh -d/.test(cmd)) return ok('');
   if (/run\.sh -k|run\.sh -r/.test(cmd)) return ok('ok\n@@EOF@@\n');
   if (/whoami/.test(cmd)) return ok('root\n');
-  // 状态采集 probe(): 一次 shell 批量
+  // 状态采集 probe(): 一次 shell 批量 (对齐真实 @@EOF@@ + | 分隔格式)
   if (/INST=/.test(cmd)) {
-    return ok('INST=yes\nBR=yes\nDM=yes\nDae=yes\nHS=yes\nV6=2408:8400:8:1::1\nLC=2\nDNS=yes\n@@EOF@@\n');
+    return ok('@@EOF@@\nINST=yes|BR=yes|DM=yes|Dae=yes|HS=yes|DNS=yes|HN=1|V6=240e:870:40:4660::1|LC=2\n');
   }
   if (/dnsmasq\.hosts\.conf/.test(cmd)) return ok('');
   return ok('');

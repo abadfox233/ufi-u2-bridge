@@ -15,7 +15,7 @@ FM_U20 (UNISOC 随身WiFi, Android 13, 32 位 userland) 的 **WiFi/有线同网�
   不再写死运营商; 前缀每次重拨变化也能自动跟上, 需要时可用 `KANO_V6_PREFIX` 显式指定
 - **Clash 透明代理零冲突**: tproxy 流量照常命中, v6 纯转发直通
 - **域名劫持**: 内置 DNS 服务(53), 可把任意域名解析到内网 IP (iStore 风格), 面板可视化增删
-- **全内存态**: `run.sh -k` 或重启即还原出厂网络; 15s 守护自愈(桥/MAC/路由表/v6 前缀/热点)
+- **全内存态**: `run.sh -k` 或重启即还原出厂网络; 5s 无阻塞守护自愈(桥/MAC/v4+v6转发规则/五表路由/v6 前缀/热点, v1.10)
 - **热点守护 (v1.7)**: 蜂窝重拨会拆掉厂商 tethering 栈导致热点不再复活, 守护检测后自动 `HotspotCtl restart`
   (依赖厂商的 `hotspotctl.dex`, 已随发行包/插件一起提供, 见下「第三方组件说明」)
 
@@ -29,13 +29,13 @@ FM_U20 (UNISOC 随身WiFi, Android 13, 32 位 userland) 的 **WiFi/有线同网�
 
 两种方式, 任选其一:
 
-1. **插件(推荐)**: UFI Tools 插件管理导入 `plugin/bridge_manager_v1.9.js.txt` (自包含, 离线可装),
-   主界面出现「桥接管理」, 点【安装】即部署到 `/data/kano_bridge/`。
-2. **手动**: 解 `dist/kano_bridge_v1.7.tar.gz` 到 `/data/kano_bridge/`, 补执行权限后启动:
+1. **插件(推荐)**: UFI Tools 插件管理导入 `plugin/bridge_manager_v1.10.js.txt` (自包含, 离线可装),
+   主界面出现「桥接管理」, 点【安装/修复】即部署到 `/data/kano_bridge/`。
+2. **手动**: 解 `dist/kano_bridge_v1.10.tar.gz` 到 `/data/kano_bridge/`, 补执行权限后启动:
 
 ```sh
 mkdir -p /data/kano_bridge
-tar xzf kano_bridge_v1.7.tar.gz -C /data/kano_bridge
+tar xzf kano_bridge_v1.10.tar.gz -C /data/kano_bridge
 chmod 755 /data/kano_bridge /data/kano_bridge/run.sh /data/kano_bridge/off.sh /data/kano_bridge/bin/dnsmasq
 sh /data/kano_bridge/run.sh -s
 ```
@@ -52,7 +52,7 @@ sh /data/kano_bridge/run.sh -k   # 停止并还原出厂网络
 sh /data/kano_bridge/run.sh -r   # 重启(改 dnsmasq.conf / 劫持条目后用)
 sh /data/kano_bridge/run.sh -t   # 状态
 sh /data/kano_bridge/run.sh -m   # 单轮自愈
-sh /data/kano_bridge/run.sh -d   # 守护循环(15s)
+sh /data/kano_bridge/run.sh -d   # 守护循环(默认 5s, KANO_POLL_SEC 可调)
 ```
 
 ### 换运营商 / 指定 v6 前缀 (v1.8)
@@ -90,15 +90,15 @@ server=/内网域名后缀/192.168.88.1
 - `bin-armv7/` `dnsmasq` 2.90 (zig 交叉编译静态, Android 补丁: 无 `/etc/passwd` 时强制以 root 运行)
 - `gen/gen_bridge_plugin_v13.py` 插件生成器(改 `scripts/` 后重跑即重新打包, 产物确定性)
 - `gen/plugin_harness_bridge.js` 插件宿主模拟器(交付前自检, 见下)
-- `dist/` tar.gz 发行包(v1.3 ~ v1.8)
+- `dist/` tar.gz 发行包(v1.3 ~ v1.10)
 
 ## 自检
 
 ```bash
 # 正例: 期望全绿 (含真跑一遍插件安装流)
-node gen/plugin_harness_bridge.js plugin/bridge_manager_v1.9.js.txt ok
+node gen/plugin_harness_bridge.js plugin/bridge_manager_v1.10.js.txt ok
 # 负例: 期望安装链正确报错 (验证桩件真的会拦)
-node gen/plugin_harness_bridge.js plugin/bridge_manager_v1.9.js.txt nodnsmasq
+node gen/plugin_harness_bridge.js plugin/bridge_manager_v1.10.js.txt nodnsmasq
 ```
 
 模拟器桩掉宿主 DOM / shell 桥, 会**真跑一遍 `doInstall`** —— 把插件分块写进 `.b64.tmp` 的 base64 拼回来,
@@ -123,7 +123,7 @@ DHCP/DNS 直接不启动)、以及字节是否与生成器产物一致; 另外�
 
 ## 已知限制
 
-- 守护是 15s 轮询(Android 用户态没有可订阅的网络事件源), 非中断驱动。
+- 守护是 5s 轮询(Android 用户态没有可订阅的网络事件源), 非中断驱动。
 - 未附开源许可证: 默认保留所有权利(第三方组件 dnsmasq 仍受 GPLv2 约束)。
 
 ## 免责声明
